@@ -116,6 +116,7 @@ if(MAML_BUILD_TESTS)
     add_executable(maml_tests
         tests/main.cpp
         tests/test_generate.cpp
+        tests/test_memory.cpp
         tests/test_simd_backend.cpp
         tests/test_v1.cpp
     )

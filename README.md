@@ -109,6 +109,43 @@ functions. Keep backing bytes and ranges alive and
 unchanged during calls. Compiled patterns and pipelines are immutable and can
 be shared between threads.
 
+### In-process C++ scans
+
+`<maml/memory.hpp>` scans a borrowed, readable byte span with a compiled v1
+pattern. Use `maml::memory::scan` for a single span, `scan_section` for a section
+name, or `scan_executable` for executable, non-discardable sections. Section
+spans must be nonoverlapping and ordered by ascending address. Each scan
+returns an optional hit with the byte pointer and the v1 match. Match offsets
+are relative to the scanned span, while address captures use its live address.
+
+`<maml/module.hpp>` supplies those section spans for modules loaded in the
+current process. The Windows backend uses the PE section table and current
+page protections to expose readable runs. Discover modules with
+`maml::module::current_executable()` or `maml::module::from_address(address)`.
+Discovery returns an empty optional on failure. On hosts without a backend,
+`maml::module::available` is false and discovery returns an empty optional.
+
+```cpp
+#include <maml/module.hpp>
+
+void scan_executable() {
+    const auto module = maml::module::current_executable();
+    if (!module)
+        return;
+    const maml::v1::Pattern pattern{"E8 rel32(callee) 48 8B ??"};
+    const auto hit = maml::memory::scan_section(
+        module->sections(), ".text", pattern, maml::memory::Direction::Backward);
+    // Use hit and any borrowed byte addresses while module is alive.
+}
+```
+
+The optional `skip` argument counts matches across eligible spans in the
+selected address order. Each match is bounded by its own readable span.
+`rel32(name)` can capture an address outside that span, while `:follow`
+requires the target to be within it. Keep a `Module` alive while using its
+section views or hit pointers, and keep the scanned bytes and page protections
+stable during a scan.
+
 ### V1 pipeline stages
 
 | Stage | Result |
