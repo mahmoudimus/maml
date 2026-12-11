@@ -1192,9 +1192,18 @@ pattern spells the segment. Omitted base and index must be absent and an omitted
 displacement must be zero.
 
 Displacement terms are `disp` (any), `disp(name)` (captured as a
-`DisplacementValue` with `site`), a literal such as `0x14` or `-8`, and, only
+`DisplacementValue` with `site`), `disp8`/`disp32` and `disp8(name)`/`disp32(name)`
+(the same, but only when the instruction encodes its displacement in one or four
+bytes), a literal such as `0x14` or `-8`, and, only
 with `rip`, `rel` or `rel(name)` (captured as `ResolvedRelativeTarget`). Capture
 names in a token are not indexed when they appear under `?`.
+
+The width is the raw encoding, not the value's range: `[rbp]` and `[r13]` always
+encode a zero `disp8`, RIP-relative and base-less SIB operands are always
+`disp32`, and under EVEX a `disp8` is scaled, so `disp8(name)` can capture a
+value such as `0x1fc0`. A 64-bit `moffs` displacement matches only `disp`. A
+literal displacement matches any encoding of that value; it cannot be combined
+with a width.
 
 `ptr` and a trailing `...` operand list are not part of the grammar. `<*>{0..12}` skips up to twelve whole
 instructions. An exact byte run after tokens or bounded gaps still seeds the

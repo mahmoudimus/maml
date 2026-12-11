@@ -210,3 +210,15 @@ def test_register_variable_class_constrains_each_use():
     for bad in ('<mov %o:vec, *>', '<mov %o:rax, *>'):
         with pytest.raises(v1.CompileError):
             v1.Pattern(bad)
+
+
+def test_displacement_width_pins_the_encoding():
+    # f2 0f 11 81 0c020000 = movsd [rcx+0x20c],xmm0; one byte in it decodes as movups disp32
+    movsd_tail = v1.Image(bytes.fromhex('F20F11810C020000'))
+    disp8 = v1.Image(bytes.fromhex('0F114128'))
+    any_width = v1.Pattern('<movups xmmword [rcx+disp(f)], xmm0>')
+    pinned = v1.Pattern('<movups xmmword [rcx+disp8(f)], xmm0>')
+    assert any_width.match_at(movsd_tail, 1) is not None
+    assert pinned.match_at(movsd_tail, 1) is None
+    assert pinned.match_at(disp8, 0).captures['f'].value == 0x28
+    assert v1.Pattern('<movups xmmword [rcx+disp32(f)], xmm0>').match_at(movsd_tail, 1).captures['f'].value == 0x20C

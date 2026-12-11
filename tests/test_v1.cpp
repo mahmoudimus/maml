@@ -885,4 +885,29 @@ TEST_CASE("v1 register variables take a class per use", "[v1][token]") {
     REQUIRE(capture_error("<mov %a:rax, eax>") == "InvalidArgument");
     REQUIRE(capture_error("<mov %a: gpr32, eax>") == "InvalidSyntax");
 }
+TEST_CASE("v1 disp8 and disp32 pin the encoded displacement width", "[v1][token]") {
+    // movups [rcx+0x28],xmm0 (disp8) vs movups [rcx+0x20c],xmm0 (disp32)
+    REQUIRE(matches_at_zero("<movups xmmword [rcx+disp8(f)], xmm0>", "0F 11 41 28"));
+    REQUIRE_FALSE(matches_at_zero("<movups xmmword [rcx+disp8(f)], xmm0>", "0F 11 81 0C 02 00 00"));
+    REQUIRE(matches_at_zero("<movups xmmword [rcx+disp32(f)], xmm0>", "0F 11 81 0C 02 00 00"));
+    REQUIRE_FALSE(matches_at_zero("<movups xmmword [rcx+disp32(f)], xmm0>", "0F 11 41 28"));
+    // a small value in the disp32 form is still disp32
+    REQUIRE(matches_at_zero("<mov eax, dword [rcx+disp32]>", "8B 81 10 00 00 00"));
+    REQUIRE_FALSE(matches_at_zero("<mov eax, dword [rcx+disp8]>", "8B 81 10 00 00 00"));
+    REQUIRE(matches_at_zero("<mov eax, dword [rcx+disp]>", "8B 41 10"));
+    REQUIRE_FALSE(matches_at_zero("<mov eax, dword [rcx+disp8]>", "8B 01"));  // no displacement
+    REQUIRE(capture_error("<mov eax, dword [rcx+disp8+0x10]>") == "InvalidSyntax");
+    REQUIRE(capture_error("<mov eax, dword [rcx+disp16]>") == "InvalidArgument");
+    REQUIRE(capture_error("<mov eax, dword [rcx+disp64(f)]>") == "InvalidArgument");
+    // [rbp] always encodes a zero disp8; RIP-relative and base-less SIB are disp32
+    REQUIRE(matches_at_zero("<mov eax, dword [rbp+disp8]>", "8B 45 00"));
+    REQUIRE(matches_at_zero("<mov eax, dword [rbp]>", "8B 45 00"));
+    REQUIRE_FALSE(matches_at_zero("<mov eax, dword [rbp+disp32]>", "8B 45 00"));
+    REQUIRE(matches_at_zero("<mov eax, dword [r13+disp8]>", "41 8B 45 00"));
+    REQUIRE(matches_at_zero("<mov eax, dword [rcx*4+disp32]>", "8B 04 8D 10 00 00 00"));
+    REQUIRE_FALSE(matches_at_zero("<mov eax, dword [rcx*4+disp8]>", "8B 04 8D 10 00 00 00"));
+    // EVEX compressed disp8: one encoded byte, scaled value
+    REQUIRE(matches_at_zero("<vmovups *, *, [rcx+disp8]>", "62 F1 7C 48 10 41 7F"));
+    REQUIRE_FALSE(matches_at_zero("<vmovups *, *, [rcx+disp32]>", "62 F1 7C 48 10 41 7F"));
+}
 #endif

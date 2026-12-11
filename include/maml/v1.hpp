@@ -200,6 +200,7 @@ namespace maml::v1 {
                 Capture,
                 Relative } disp = Disp::None;
             int64_t disp_value = 0;
+            unsigned disp_bits = 0; // disp8 / disp32: required encoded width; 0: any
         };
         struct InsnToken {
             std::vector<std::string> mnemonics; // empty: any mnemonic
@@ -303,6 +304,8 @@ namespace maml::v1 {
                         if (!reg_matches(*s.index, m.index_register, o.index_root, o.index_class, bound) || m.scale != s.scale)
                             return false;
                     } else if (m.index_register != "none")
+                        return false;
+                    if (s.disp_bits && m.disp_bits != s.disp_bits)
                         return false;
                     switch (s.disp) {
                     case OperandSpec::Disp::None:
@@ -498,8 +501,13 @@ namespace maml::v1 {
                     if (!peek('%')) {
                         const size_t save = pos;
                         const auto w = word();
-                        if (w == "disp" || w == "rel") {
+                        const bool sized = w == "disp8" || w == "disp32";
+                        if (!sized && w.size() > 4 && w.starts_with("disp") && std::isdigit(static_cast<unsigned char>(w[4])))
+                            fail("InvalidArgument", "displacement width must be disp8 or disp32");
+                        if (w == "disp" || sized || w == "rel") {
                             set_disp(w == "rel" ? OperandSpec::Disp::Relative : OperandSpec::Disp::Any);
+                            if (sized)
+                                o.disp_bits = w == "disp8" ? 8 : 32;
                             if (peek('(')) {
                                 if (w != "rel")
                                     o.disp = OperandSpec::Disp::Capture;

@@ -22,7 +22,9 @@ All notable user-visible changes to this project are documented here. The format
   64; `%name:class`, written without whitespace, also requires that class at this use), mnemonic
   alternatives (`<movzx|movsx ...>`), `imm` or a literal compared at operand width (a literal that does not
   fit never matches), `rel` / `rel(name)`, and memory operands with optional
-  size prefix and `fs:` / `gs:` segment (matched only when spelled). `?` names
+  size prefix and `fs:` / `gs:` segment (matched only when spelled).
+  `disp8` / `disp32` (and `disp8(name)` / `disp32(name)`) also require the
+  encoded displacement width; the insn stage had no width filter. `?` names
   are not indexed. Requires `MAML_ENABLE_INSN`; otherwise `UnsupportedFeature`.
 - **`all` pipeline stage.** Last stage only; returns the previous stage's
   records or values without the implicit result or cardinality check.
@@ -38,7 +40,7 @@ All notable user-visible changes to this project are documented here. The format
   instruction for a `DisplacementValue` captured by a token's `disp(name)`;
   otherwise none. It takes part in ordering and equality.
 - Conformance vectors for implicit results, `all`, cardinality, quantifiers and
-  instruction tokens (113 vectors).
+  instruction tokens (115 vectors).
 
 ### Changed
 
@@ -98,7 +100,7 @@ All notable user-visible changes to this project are documented here. The format
 - **`decode.hpp` decoder fields used only by the insn stage**: `Visibility`,
   `known_register`, `Instruction::memory`, and `MemoryOperand::index`,
   `visibility`, `base_is_gpr`, `base_is_stack`, `reads`, `writes`,
-  `disp_offset` and `disp_size`. `decode_one` returns the visible operands, now as
+  `disp_offset`. `disp_size` (bytes) is now `disp_bits` (bits). `decode_one` returns the visible operands, now as
   `Operand` / `OperandKind` with `RegisterClass`, `RegisterInfo`,
   `lookup_register`, `known_mnemonic` and `Instruction::operand_width`.
   `MemoryOperand::segment` is `""` without a segment override (was `"none"`),

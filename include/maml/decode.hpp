@@ -27,6 +27,7 @@ namespace maml::decode {
         std::string_view base = "none", index_register = "none", segment;
         unsigned scale = 0;
         int64_t displacement = 0;
+        unsigned disp_bits = 0; // encoded displacement width: 0, 8, 16, 32 or 64
         unsigned size_bytes = 0;
     };
     enum class OperandKind { Register,
@@ -138,6 +139,7 @@ namespace maml::decode {
                 v.mem.segment = o.mem.segment == ZYDIS_REGISTER_NONE ? "" : ZydisRegisterGetString(o.mem.segment);
                 v.mem.scale = o.mem.index == ZYDIS_REGISTER_NONE ? 0 : o.mem.scale;
                 v.mem.displacement = o.mem.disp.has_displacement ? o.mem.disp.value : 0;
+                v.mem.disp_bits = o.mem.disp.has_displacement ? insn.raw.disp.size : 0;
                 v.mem.size_bytes = o.size / 8;
                 v.reg_root = detail::register_root(o.mem.base);
                 v.reg_class = detail::register_class(o.mem.base);

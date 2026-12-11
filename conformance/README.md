@@ -6,7 +6,7 @@ on a particular matcher, language, object layout, exception class, or build
 system. Rust, C++, Python, JavaScript, and other implementations can consume the
 same file or expose the adapter protocol below.
 
-**Status:** all 113 supplied vectors pass against the decoder-enabled C++ semantic frontend
+**Status:** all 115 supplied vectors pass against the decoder-enabled C++ semantic frontend
 through its Cython bindings and the `maml.v1_adapter` JSONL adapter. This checks
 the listed contracts, not complete language coverage or performance. The
 unversioned parser remains a separate dialect.
@@ -204,7 +204,7 @@ Tokens (`<mov gpr32, [rcx+0x20]>`, `<mov>`, `<*>`, `<call rel(t)>`) are defined
 in the README. The vectors use literal displacements and start-address or `rel`
 results. The response encoding has no `site` field, so the `disp(name)`
 capture, a `DisplacementValue` with a `site`, is covered by the C++ and Python
-tests instead. Twenty-six instruction vectors cover operand count and mnemonic-only
+tests instead. Twenty-eight instruction vectors cover operand count and mnemonic-only
 tokens, register classes and variables, index/displacement omission rules,
 immediate width, `fs`/`gs` segments, relative targets, quantified tokens and
 boundary trust. They require the optional instruction-decoder capability.

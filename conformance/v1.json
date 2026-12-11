@@ -2466,6 +2466,54 @@
       }
     },
     {
+      "id": "insn_token_disp8_rejects_disp32_encoding",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32, [rcx+disp8]>\")",
+        "image": {
+          "bytes": "8B 81 20 00 00 00 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "insn_token_disp32_encoding",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32, [rcx+disp32]>\")",
+        "image": {
+          "bytes": "8B 81 20 00 00 00 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
       "id": "insn_token_mnemonic_only",
       "request": {
         "dialect": "maml-v1",
