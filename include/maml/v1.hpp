@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: BSL-1.0 OR MIT
 #pragma once
+#include "decode.hpp"
 #include "mamlscan.hpp"
 #include <bit>
+#include <functional>
+#include <unordered_set>
+#ifndef MAML_MEMO_AFTER_STEPS
+    // Steps one match attempt runs before it starts pruning revisited states.
+    #define MAML_MEMO_AFTER_STEPS 4096
+#endif
 #include <charconv>
 #include <map>
 #include <set>
@@ -18,6 +25,9 @@ namespace maml::v1 {
     struct Value {
         uint64_t value = 0;
         std::string kind = "CursorAddress", space = "image";
+        // The instruction a DisplacementValue was decoded from. Two equal
+        // displacements at different instructions are different results.
+        std::optional<uint64_t> site;
         // Keep full-width address storage; displacement scalars use signed bits.
         bool is_signed() const {
             return kind == "DisplacementValue";
@@ -31,7 +41,7 @@ namespace maml::v1 {
             // Numeric ordering agrees with Python while retaining uint64 addresses.
             const bool negative = is_signed() && as_signed() < 0;
             const bool other_negative = other.is_signed() && other.as_signed() < 0;
-            return std::tuple{ !negative, value, kind, space } <=> std::tuple{ !other_negative, other.value, other.kind, other.space };
+            return std::tuple{ !negative, value, kind, space, site } <=> std::tuple{ !other_negative, other.value, other.kind, other.space, other.site };
         }
         bool operator==(const Value&) const = default;
     };
@@ -58,6 +68,11 @@ namespace maml::v1 {
         std::span<const uint8_t> bytes;
         uint64_t base = 0;
         std::map<uint64_t, uint64_t> pointer_map;
+        // Trusted instruction boundaries (start offset -> end offset). When
+        // present, instruction tokens only match at a known start with the
+        // recorded length, so a token never decodes from inside another
+        // instruction.
+        const std::map<uint64_t, uint64_t>* instructions = nullptr;
         std::optional<uint64_t> mapped_pointer(uint64_t raw) const {
             auto it = pointer_map.find(raw);
             if (it == pointer_map.end() || !readable(it->second))
@@ -133,7 +148,8 @@ namespace maml::v1 {
             Reference,
             Split,
             Jump,
-            Accept };
+            Accept,
+            Insn };
         struct Instruction {
             Op op = Op::Accept;
             uint8_t mask = 0, value = 0;
@@ -142,14 +158,487 @@ namespace maml::v1 {
             Reference reference{ Encoding::SignedRelative32LE };
             Continuation continuation = Continuation::Sequential;
         };
+
+        // ---- instruction tokens: <mnemonic operand, ...> ----
+        // A token decodes one instruction at the cursor. Without an operand
+        // list it matches any operands; with one, it matches every operand
+        // Intel syntax displays, in order. Registers match exactly, by class,
+        // or through a pattern-wide %variable bound to the 64-bit general
+        // purpose register on first use. disp(name) captures a
+        // DisplacementValue whose site is the instruction; rel(name) captures
+        // a ResolvedRelativeTarget.
+        struct RegSpec {
+            enum class Kind { Any,
+                Exact,
+                Class,
+                Var } kind = Kind::Any;
+            std::string name;
+            bool any_gpr = false;
+            bool nonstack = false; // gpr64 other than rsp and rbp
+            decode::RegisterClass cls = decode::RegisterClass::None;
+            size_t var = 0;
+            std::optional<decode::RegisterClass> var_cls; // %name:class
+            bool var_any_gpr = false;
+        };
+        struct OperandSpec {
+            enum class Kind { Any,
+                Register,
+                Immediate,
+                Relative,
+                Memory } kind = Kind::Any;
+            RegSpec reg;
+            std::optional<int64_t> imm;
+            std::optional<size_t> capture;
+            unsigned size = 0;
+            std::string segment; // "", "fs" or "gs"
+            bool any_memory = false;
+            std::optional<RegSpec> base, index;
+            unsigned scale = 1;
+            enum class Disp { None,
+                Any,
+                Literal,
+                Capture,
+                Relative } disp = Disp::None;
+            int64_t disp_value = 0;
+        };
+        struct InsnToken {
+            std::vector<std::string> mnemonics; // empty: any mnemonic
+            std::optional<std::vector<OperandSpec>> operands; // nullopt: any operands
+            bool has_capture = false;
+        };
+        inline constexpr size_t max_token_operands = 8;
+        inline constexpr size_t max_variables = 64;
+        inline bool is_gpr(decode::RegisterClass c) {
+            using decode::RegisterClass;
+            return c == RegisterClass::Gpr8 || c == RegisterClass::Gpr16 || c == RegisterClass::Gpr32 || c == RegisterClass::Gpr64;
+        }
+        inline bool reg_matches(const RegSpec& spec, std::string_view reg, std::string_view root, decode::RegisterClass cls,
+            std::vector<std::string_view>& vars) {
+            switch (spec.kind) {
+            case RegSpec::Kind::Any: return true;
+            case RegSpec::Kind::Exact: return reg == spec.name;
+            case RegSpec::Kind::Class:
+                if (spec.any_gpr)
+                    return is_gpr(cls);
+                return cls == spec.cls && !(spec.nonstack && (root == "rsp" || root == "rbp"));
+            case RegSpec::Kind::Var:
+                if (!is_gpr(cls))
+                    return false;
+                if (spec.var_cls) {
+                    RegSpec c;
+                    c.kind = RegSpec::Kind::Class;
+                    c.cls = *spec.var_cls;
+                    c.any_gpr = spec.var_any_gpr;
+                    c.nonstack = spec.nonstack;
+                    if (!reg_matches(c, reg, root, cls, vars))
+                        return false;
+                }
+                // A variable names a register's 64-bit root, except that
+                // ah/bh/ch/dh are distinct from al/bl/cl/dl.
+                const auto key = reg == "ah" || reg == "bh" || reg == "ch" || reg == "dh" ? reg : root;
+                if (vars[spec.var].empty()) {
+                    vars[spec.var] = key;
+                    return true;
+                }
+                return vars[spec.var] == key;
+            }
+            return false;
+        }
+        // Match one decoded instruction; on success commit captures and bindings.
+        inline bool token_matches(const InsnToken& t, const decode::Instruction& di, uint64_t address,
+            std::vector<std::optional<Value>>& captures, std::vector<std::string_view>& vars) {
+            if (!t.mnemonics.empty() && std::find(t.mnemonics.begin(), t.mnemonics.end(), di.mnemonic) == t.mnemonics.end())
+                return false;
+            if (!t.operands)
+                return true;
+            const auto& specs = *t.operands;
+            if (di.operands.size() != specs.size())
+                return false;
+            auto bound = vars;
+            std::vector<std::pair<size_t, Value>> taken;
+            for (size_t k = 0; k < specs.size(); ++k) {
+                const auto& s = specs[k];
+                const auto& o = di.operands[k];
+                using K = OperandSpec::Kind;
+                if (s.kind == K::Any)
+                    continue;
+                if (s.kind == K::Register) {
+                    if (o.kind != decode::OperandKind::Register || !reg_matches(s.reg, o.reg, o.reg_root, o.reg_class, bound))
+                        return false;
+                } else if (s.kind == K::Immediate) {
+                    if (o.kind != decode::OperandKind::Immediate || o.imm_relative)
+                        return false;
+                    if (s.imm) {
+                        // Compare at the instruction's operand width: 6A FF is push -1, not push 0xFF.
+                        const unsigned width = di.operand_width ? di.operand_width : 64;
+                        const uint64_t mask = width >= 64 ? UINT64_MAX : (uint64_t(1) << width) - 1;
+                        const int64_t lit = *s.imm;
+                        const bool fits = width >= 64 || (lit >= -(int64_t(1) << (width - 1)) && (lit < 0 || uint64_t(lit) <= mask));
+                        if (!fits || (o.imm & mask) != (std::bit_cast<uint64_t>(lit) & mask))
+                            return false;
+                    }
+                } else if (s.kind == K::Relative) {
+                    if (o.kind != decode::OperandKind::Immediate || !o.imm_relative)
+                        return false;
+                    if (s.capture) {
+                        uint64_t target;
+                        if (!add_signed(address, std::bit_cast<int64_t>(o.imm), target))
+                            return false;
+                        taken.push_back({ *s.capture, Value{ target, "ResolvedRelativeTarget", "image" } });
+                    }
+                } else {
+                    if (o.kind != decode::OperandKind::Memory)
+                        return false;
+                    const auto& m = o.mem;
+                    if (s.size && m.size_bytes != s.size)
+                        return false;
+                    const bool far_segment = m.segment == "fs" || m.segment == "gs";
+                    if (s.segment.empty() ? far_segment : m.segment != s.segment)
+                        return false;
+                    if (s.any_memory)
+                        continue;
+                    if (s.base ? !reg_matches(*s.base, m.base, o.reg_root, o.reg_class, bound) : m.base != "none")
+                        return false;
+                    if (s.index) {
+                        if (!reg_matches(*s.index, m.index_register, o.index_root, o.index_class, bound) || m.scale != s.scale)
+                            return false;
+                    } else if (m.index_register != "none")
+                        return false;
+                    switch (s.disp) {
+                    case OperandSpec::Disp::None:
+                        if (m.displacement)
+                            return false;
+                        break;
+                    case OperandSpec::Disp::Any: break;
+                    case OperandSpec::Disp::Literal:
+                        if (m.displacement != s.disp_value)
+                            return false;
+                        break;
+                    case OperandSpec::Disp::Capture: {
+                        Value v{ std::bit_cast<uint64_t>(m.displacement), "DisplacementValue", "scalar" };
+                        v.site = address;
+                        taken.push_back({ *s.capture, v });
+                        break;
+                    }
+                    case OperandSpec::Disp::Relative: {
+                        uint64_t end, target;
+                        if (!add(address, di.length, end) || !add_signed(end, m.displacement, target))
+                            return false;
+                        if (s.capture)
+                            taken.push_back({ *s.capture, Value{ target, "ResolvedRelativeTarget", "image" } });
+                        break;
+                    }
+                    }
+                }
+            }
+            vars = std::move(bound);
+            for (auto& [id, v] : taken)
+                captures[id] = v;
+            return true;
+        }
+        class TokenParser {
+            std::string_view src;
+            size_t pos = 0, origin;
+            std::function<size_t(std::string)> capture_id;
+            std::function<size_t(std::string)> var_id;
+            bool has_capture = false;
+            [[noreturn]] void fail(std::string code, std::string message) const {
+                throw Error(std::move(code), "instruction token: " + std::move(message), origin + pos);
+            }
+            void ws() {
+                while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos])))
+                    ++pos;
+            }
+            bool take(std::string_view s) {
+                ws();
+                if (src.substr(pos, s.size()) == s) {
+                    pos += s.size();
+                    return true;
+                }
+                return false;
+            }
+            bool peek(char c) {
+                ws();
+                return pos < src.size() && src[pos] == c;
+            }
+            std::string word() {
+                ws();
+                size_t b = pos;
+                while (pos < src.size() && (std::isalnum(static_cast<unsigned char>(src[pos])) || src[pos] == '_'))
+                    ++pos;
+                if (b == pos)
+                    fail("InvalidSyntax", "expected a name");
+                return std::string(src.substr(b, pos - b));
+            }
+            bool at_number() {
+                ws();
+                size_t p = pos;
+                if (p < src.size() && src[p] == '-')
+                    ++p;
+                return p < src.size() && std::isdigit(static_cast<unsigned char>(src[p]));
+            }
+            int64_t number(bool negate = false) {
+                ws();
+                if (pos < src.size() && src[pos] == '-') {
+                    negate = !negate;
+                    ++pos;
+                }
+                int base = 10;
+                if (src.substr(pos, 2) == "0x" || src.substr(pos, 2) == "0X") {
+                    base = 16;
+                    pos += 2;
+                }
+                size_t b = pos;
+                while (pos < src.size() && std::isxdigit(static_cast<unsigned char>(src[pos])))
+                    ++pos;
+                uint64_t v = 0;
+                auto r = std::from_chars(src.data() + b, src.data() + pos, v, base);
+                if (b == pos || r.ec != std::errc{} || r.ptr != src.data() + pos)
+                    fail("InvalidArgument", "invalid number");
+                constexpr uint64_t min_magnitude = uint64_t(1) << 63;
+                if (negate) {
+                    if (v > min_magnitude)
+                        fail("InvalidArgument", "number out of range");
+                    return v == min_magnitude ? INT64_MIN : -int64_t(v);
+                }
+                return std::bit_cast<int64_t>(v); // 0x8000... and above keep their bit pattern
+            }
+            size_t named(std::function<size_t(std::string)>& id) {
+                if (!take("("))
+                    fail("InvalidSyntax", "expected '('");
+                auto n = word();
+                if (!take(")"))
+                    fail("InvalidSyntax", "expected ')'");
+                return id(std::move(n));
+            }
+            size_t capture() {
+                has_capture = true;
+                return named(capture_id);
+            }
+            RegSpec regspec() {
+                using decode::RegisterClass;
+                RegSpec r;
+                if (take("%")) {
+                    r.kind = RegSpec::Kind::Var;
+                    r.var = var_id(word());
+                    // %name:class -- this use must also be in a GPR class.
+                    if (pos < src.size() && src[pos] == ':') {
+                        ++pos;
+                        if (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos])))
+                            fail("InvalidSyntax", "no whitespace after ':' in %name:class");
+                        auto c = regspec_class(word());
+                        if (c.kind != RegSpec::Kind::Class || c.cls == RegisterClass::Vector)
+                            fail("InvalidArgument", "a register variable takes a general-purpose class");
+                        r.var_cls = c.cls;
+                        r.var_any_gpr = c.any_gpr;
+                        r.nonstack = c.nonstack;
+                    }
+                    return r;
+                }
+                return regspec_class(word());
+            }
+            RegSpec regspec_class(const std::string& w) {
+                using decode::RegisterClass;
+                RegSpec r;
+                r.kind = RegSpec::Kind::Class;
+                if (w == "gpr")
+                    r.any_gpr = true;
+                else if (w == "gpr8")
+                    r.cls = RegisterClass::Gpr8;
+                else if (w == "gpr16")
+                    r.cls = RegisterClass::Gpr16;
+                else if (w == "gpr32")
+                    r.cls = RegisterClass::Gpr32;
+                else if (w == "gpr64")
+                    r.cls = RegisterClass::Gpr64;
+                else if (w == "nonstack") {
+                    r.cls = RegisterClass::Gpr64;
+                    r.nonstack = true;
+                }
+                else if (w == "vec")
+                    r.cls = RegisterClass::Vector;
+                else if (decode::lookup_register(w)) {
+                    r.kind = RegSpec::Kind::Exact;
+                    r.name = w;
+                } else
+                    fail("InvalidArgument", "unknown register '" + w + "'");
+                return r;
+            }
+            void memory(OperandSpec& o) {
+                o.kind = OperandSpec::Kind::Memory;
+                if (take("*")) {
+                    o.any_memory = true;
+                    if (!take("]"))
+                        fail("InvalidSyntax", "expected ']'");
+                    return;
+                }
+                bool first = true, disp_seen = false;
+                auto set_disp = [&](OperandSpec::Disp d) {
+                    if (disp_seen)
+                        fail("InvalidSyntax", "repeated displacement");
+                    disp_seen = true;
+                    o.disp = d;
+                };
+                for (;;) {
+                    bool negative = false;
+                    if (!first) {
+                        if (take("]"))
+                            break;
+                        if (take("-"))
+                            negative = true;
+                        else if (!take("+"))
+                            fail("InvalidSyntax", "expected '+', '-' or ']'");
+                    }
+                    first = false;
+                    if (negative || at_number()) {
+                        set_disp(OperandSpec::Disp::Literal);
+                        o.disp_value = number(negative);
+                        continue;
+                    }
+                    if (!peek('%')) {
+                        const size_t save = pos;
+                        const auto w = word();
+                        if (w == "disp" || w == "rel") {
+                            set_disp(w == "rel" ? OperandSpec::Disp::Relative : OperandSpec::Disp::Any);
+                            if (peek('(')) {
+                                if (w != "rel")
+                                    o.disp = OperandSpec::Disp::Capture;
+                                o.capture = capture();
+                            }
+                            continue;
+                        }
+                        pos = save;
+                    }
+                    auto r = regspec();
+                    if (take("*")) {
+                        if (o.index)
+                            fail("InvalidSyntax", "repeated index register");
+                        o.index = r;
+                        const auto s = number();
+                        if (s != 1 && s != 2 && s != 4 && s != 8)
+                            fail("InvalidArgument", "scale must be 1, 2, 4 or 8");
+                        o.scale = unsigned(s);
+                    } else if (!o.base)
+                        o.base = r;
+                    else if (!o.index)
+                        o.index = r;
+                    else
+                        fail("InvalidSyntax", "too many registers");
+                }
+                if (o.disp == OperandSpec::Disp::Relative && !(o.base && o.base->kind == RegSpec::Kind::Exact && o.base->name == "rip" && !o.index))
+                    fail("InvalidArgument", "rel requires [rip+rel]");
+            }
+            OperandSpec operand() {
+                OperandSpec o;
+                if (take("*"))
+                    return o;
+                if (at_number()) {
+                    o.kind = OperandSpec::Kind::Immediate;
+                    o.imm = number();
+                    return o;
+                }
+                if (peek('%')) {
+                    o.kind = OperandSpec::Kind::Register;
+                    o.reg = regspec();
+                    return o;
+                }
+                if (peek('[')) {
+                    take("[");
+                    memory(o);
+                    return o;
+                }
+                const size_t save = pos;
+                const auto w = word();
+                static constexpr std::pair<std::string_view, unsigned> sizes[] = {
+                    { "byte", 1 }, { "word", 2 }, { "dword", 4 }, { "qword", 8 }, { "tbyte", 10 }, { "xmmword", 16 }, { "ymmword", 32 }, { "zmmword", 64 }
+                };
+                for (auto [name, bytes] : sizes)
+                    if (w == name) {
+                        o.size = bytes;
+                        if (take("fs:"))
+                            o.segment = "fs";
+                        else if (take("gs:"))
+                            o.segment = "gs";
+                        if (!take("["))
+                            fail("InvalidSyntax", "expected '[' after size");
+                        memory(o);
+                        return o;
+                    }
+                if ((w == "fs" || w == "gs") && take(":")) {
+                    o.segment = w;
+                    if (!take("["))
+                        fail("InvalidSyntax", "expected '[' after segment");
+                    memory(o);
+                    return o;
+                }
+                if (w == "imm") {
+                    o.kind = OperandSpec::Kind::Immediate;
+                    return o;
+                }
+                if (w == "rel") {
+                    o.kind = OperandSpec::Kind::Relative;
+                    if (peek('('))
+                        o.capture = capture();
+                    return o;
+                }
+                pos = save;
+                o.kind = OperandSpec::Kind::Register;
+                o.reg = regspec();
+                return o;
+            }
+
+        public:
+            TokenParser(std::string_view s, size_t at, std::function<size_t(std::string)> cap, std::function<size_t(std::string)> var)
+                : src(s), origin(at), capture_id(std::move(cap)), var_id(std::move(var)) {}
+            InsnToken parse() {
+                if (!decode::available)
+                    fail("UnsupportedFeature", "instruction tokens require a build with MAML_ENABLE_INSN enabled");
+                InsnToken t;
+                if (!take("*")) {
+                    do {
+                        auto m = word();
+                        if (!decode::known_mnemonic(m))
+                            fail("InvalidArgument", "unknown mnemonic '" + m + "'");
+                        if (std::find(t.mnemonics.begin(), t.mnemonics.end(), m) != t.mnemonics.end())
+                            fail("InvalidSyntax", "repeated mnemonic '" + m + "'");
+                        t.mnemonics.push_back(std::move(m));
+                    } while (take("|"));
+                } else if (ws(), pos == src.size())
+                    return t; // <*>: any instruction
+                ws();
+                if (pos == src.size())
+                    return t; // mnemonic only: any operands
+                t.operands.emplace();
+                for (;;) {
+                    if (t.operands->size() == max_token_operands)
+                        fail("ResourceLimit", "more than 8 operands");
+                    t.operands->push_back(operand());
+                    ws();
+                    if (pos == src.size())
+                        break;
+                    if (!take(","))
+                        fail("InvalidSyntax", "expected ',' between operands");
+                }
+                t.has_capture = has_capture;
+                return t;
+            }
+        };
         struct Node {
             Instruction instruction;
             std::vector<std::vector<Node>> branches;
+            // A quantifier's optional iterations: each branch runs only if the
+            // previous one did, and any of them may be the last. Lowered flat
+            // (Split-to-exit before each), so leaving costs one step.
+            bool ladder = false;
         };
         class Parser {
             std::string_view source;
             size_t pos = 0;
             std::vector<std::string>& names;
+            std::vector<InsnToken>& tokens;
+            std::vector<std::string>& vars;
+            std::set<std::string> reserved; // base names of quantified captures
+            size_t expanded = 0;            // nodes emitted by quantifier expansion
             [[noreturn]] void fail(std::string code, std::string message) const {
                 throw Error(std::move(code), std::move(message), pos);
             }
@@ -179,8 +668,10 @@ namespace maml::v1 {
                 return std::string(source.substr(begin, pos - begin));
             }
             size_t capture() {
-                auto name = identifier();
-                if (std::find(names.begin(), names.end(), name) != names.end())
+                return define(identifier());
+            }
+            size_t define(std::string name, bool indexed = false) {
+                if (std::find(names.begin(), names.end(), name) != names.end() || (!indexed && reserved.contains(name)))
                     fail("DuplicateCapture", "Duplicate capture: " + name);
                 if (names.size() >= 256)
                     fail("ResourceLimit", "Pattern exceeds 256 captures");
@@ -212,7 +703,8 @@ namespace maml::v1 {
             }
 
         public:
-            Parser(std::string_view s, std::vector<std::string>& n) : source(s), names(n) {
+            Parser(std::string_view s, std::vector<std::string>& n, std::vector<InsnToken>& t, std::vector<std::string>& v)
+                : source(s), names(n), tokens(t), vars(v) {
                 if (s.size() > 65536)
                     fail("ResourceLimit", "Pattern exceeds 65536 characters");
             }
@@ -224,82 +716,235 @@ namespace maml::v1 {
                     ws();
                     if (pos == source.size() || source[pos] == ')' || source[pos] == '|')
                         break;
-                    Node node;
-                    auto& i = node.instruction;
-                    if (take('(')) {
-                        do {
-                            auto branch = sequence(depth + 1);
-                            if (branch.empty())
-                                fail("InvalidSyntax", "Empty alternative");
-                            node.branches.push_back(std::move(branch));
-                        } while (take('|'));
-                        need(')');
-                    } else if (take('[')) {
-                        i.op = Op::Gap;
-                        i.min = number<uint64_t>();
-                        i.max = i.min;
+                    const size_t names_before = names.size();
+                    const bool reference = source.substr(pos, 5) == "rel32" || source.substr(pos, 4) == "rel8" || source.substr(pos, 5) == "ptr64";
+                    Node node = atom(depth);
+                    if (!reference) {
+                        const size_t after = pos;
+                        ws();
+                        if (pos < source.size() && source[pos] == ':')
+                            fail("InvalidModifier", "Only references accept :follow");
+                        pos = after;
+                    }
+                    // A quantifier attaches with no space: X{n}, X{m..n}, (...)? and <...>?.
+                    // `?` before a nibble or `?` is a byte (`(AA)??`), not a quantifier.
+                    const bool group = !node.branches.empty() || node.instruction.op == Op::Insn;
+                    const bool brace = pos < source.size() && source[pos] == '{';
+                    const bool optional = group && pos < source.size() && source[pos] == '?' &&
+                                          (pos + 1 == source.size() || (source[pos + 1] != '?' && hex(source[pos + 1]) < 0));
+                    if (!brace && !optional) {
+                        nodes.push_back(std::move(node));
+                        continue;
+                    }
+                    if (!group && node.instruction.op == Op::Capture)
+                        fail("InvalidSyntax", "A cursor capture cannot be quantified");
+                    uint64_t min = 0, max = 1;
+                    ++pos;
+                    if (brace) {
+                        min = max = number<uint64_t>();
                         if (take('.')) {
                             need('.');
-                            i.max = number<uint64_t>();
+                            max = number<uint64_t>();
                         }
-                        need(']');
-                        if (i.max < i.min)
-                            fail("InvalidArgument", "Gap maximum precedes minimum");
-                    } else if (take('@')) {
-                        i.op = Op::Capture;
-                        need('(');
-                        i.id = capture();
-                        need(')');
-                    } else if (source.substr(pos, 5) == "rel32" || source.substr(pos, 4) == "rel8" || source.substr(pos, 5) == "ptr64") {
-                        const auto name = identifier();
-                        Encoding encoding;
-                        if (name == "rel32")
-                            encoding = Encoding::SignedRelative32LE;
-                        else if (name == "rel8")
-                            encoding = Encoding::SignedRelative8LE;
-                        else if (name == "ptr64")
-                            encoding = Encoding::AbsolutePointer64LE;
-                        else
-                            fail("InvalidReferencePolicy", "Unknown reference: " + name);
-                        i.op = Op::Reference;
-                        need('(');
-                        i.id = capture();
-                        int64_t adjustment = 0;
-                        if (take(',')) {
-                            auto arg = identifier();
-                            if (arg != "target_add" || encoding == Encoding::AbsolutePointer64LE)
-                                fail("InvalidReferencePolicy", "Unsupported reference parameter");
-                            need('=');
-                            adjustment = number<int64_t>();
-                        }
-                        need(')');
-                        i.reference = Reference(encoding, adjustment);
-                    } else {
-                        ws();
-                        if (pos + 2 > source.size())
-                            fail("InvalidSyntax", "Expected a two-nibble byte");
-                        i.op = Op::Byte;
-                        for (int n = 0; n < 2; ++n) {
-                            char c = source[pos++];
-                            int h = hex(c);
-                            if (c != '?' && h < 0)
-                                fail("InvalidSyntax", "Expected a hex nibble or ?");
-                            i.mask = uint8_t((i.mask << 4) | (c == '?' ? 0 : 15));
-                            i.value = uint8_t((i.value << 4) | (h < 0 ? 0 : h));
-                        }
+                        need('}');
                     }
-                    if (take(':')) {
-                        if (!node.branches.empty() || i.op != Op::Reference)
-                            fail("InvalidModifier", "Only references accept :follow");
+                    if (max < min || max == 0)
+                        fail("InvalidArgument", "Quantifier maximum must be positive and not below the minimum");
+                    if (max > 256)
+                        fail("ResourceLimit", "Quantifier exceeds 256 repetitions");
+                    expand(std::move(node), min, max, names_before, nodes);
+                    const size_t after = pos;
+                    ws();
+                    if (pos < source.size() && source[pos] == ':')
+                        fail("InvalidModifier", ":follow belongs on the reference, before a quantifier");
+                    pos = after;
+                }
+                return nodes;
+            }
+            static size_t node_count(const Node& n) {
+                size_t c = 1;
+                for (const auto& b : n.branches)
+                    for (const auto& x : b)
+                        c += node_count(x);
+                return c;
+            }
+            // Copy a subtree, renaming captures. Tokens are cloned only when
+            // they hold a capture, so clones are bounded by the capture limit.
+            Node remap(const Node& n, const std::map<size_t, size_t>& captures) {
+                Node out;
+                out.instruction = n.instruction;
+                out.ladder = n.ladder;
+                auto& i = out.instruction;
+                auto cap = [&](size_t id) {
+                    auto it = captures.find(id);
+                    return it == captures.end() ? id : it->second;
+                };
+                if (n.branches.empty() && (i.op == Op::Capture || i.op == Op::Reference))
+                    i.id = cap(i.id);
+                else if (n.branches.empty() && i.op == Op::Insn && tokens[i.id].has_capture) {
+                    InsnToken t = tokens[i.id];
+                    for (auto& o : *t.operands)
+                        if (o.capture)
+                            o.capture = cap(*o.capture);
+                    tokens.push_back(std::move(t));
+                    i.id = tokens.size() - 1;
+                }
+                out.branches.reserve(n.branches.size());
+                for (const auto& b : n.branches) {
+                    std::vector<Node> copy;
+                    copy.reserve(b.size());
+                    for (const auto& x : b)
+                        copy.push_back(remap(x, captures));
+                    out.branches.push_back(std::move(copy));
+                }
+                return out;
+            }
+            // Unroll a quantified atom. When it can repeat (max > 1), each
+            // capture declared inside it becomes one per iteration:
+            // name -> name[i], outer index first. The base name stays reserved.
+            void expand(Node node, uint64_t min, uint64_t max, size_t names_before, std::vector<Node>& out) {
+                const size_t size = node_count(node);
+                if (size > (size_t(1) << 18) / max || size * max > (size_t(1) << 18) - expanded)
+                    fail("ResourceLimit", "Quantifier expansion exceeds 262144 operations");
+                expanded += size * max;
+                std::vector<Node> copies;
+                if (max == 1)
+                    copies.push_back(std::move(node));
+                else {
+                    const std::vector<std::string> local(names.begin() + std::ptrdiff_t(names_before), names.end());
+                    names.resize(names_before);
+                    for (const auto& n : local)
+                        reserved.insert(n.substr(0, n.find('[')));
+                    for (uint64_t k = 0; k < max; ++k) {
+                        const auto suffix = "[" + std::to_string(k) + "]";
+                        std::map<size_t, size_t> captures;
+                        for (size_t c = 0; c < local.size(); ++c) {
+                            const auto& n = local[c];
+                            const auto b = n.find('[');
+                            captures[names_before + c] = define(b == std::string::npos ? n + suffix : n.substr(0, b) + suffix + n.substr(b), true);
+                        }
+                        copies.push_back(remap(node, captures));
+                    }
+                }
+                for (uint64_t k = 0; k < min; ++k)
+                    out.push_back(std::move(copies[k]));
+                if (max == min)
+                    return;
+                Node ladder;
+                ladder.ladder = true;
+                for (size_t k = size_t(min); k < copies.size(); ++k)
+                    ladder.branches.push_back({ std::move(copies[k]) });
+                out.push_back(std::move(ladder));
+            }
+            Node atom(unsigned depth) {
+                Node node;
+                auto& i = node.instruction;
+                if (take('<')) {
+                    const size_t begin = pos, close = source.find('>', pos);
+                    if (close == std::string_view::npos)
+                        fail("InvalidSyntax", "Expected '>'");
+                    TokenParser tp(source.substr(begin, close - begin), begin,
+                        [&](std::string n) { return define(std::move(n)); },
+                        [&](std::string n) {
+                            for (size_t k = 0; k < vars.size(); ++k)
+                                if (vars[k] == n)
+                                    return k;
+                            if (vars.size() >= max_variables)
+                                fail("ResourceLimit", "Pattern exceeds 64 register variables");
+                            vars.push_back(std::move(n));
+                            return vars.size() - 1;
+                        });
+                    tokens.push_back(tp.parse());
+                    i.op = Op::Insn;
+                    i.id = tokens.size() - 1;
+                    pos = close + 1;
+                    return node;
+                }
+                if (take('(')) {
+                    do {
+                        auto branch = sequence(depth + 1);
+                        if (branch.empty())
+                            fail("InvalidSyntax", "Empty alternative");
+                        node.branches.push_back(std::move(branch));
+                    } while (take('|'));
+                    need(')');
+                    return node;
+                }
+                if (take('[')) {
+                    i.op = Op::Gap;
+                    i.min = number<uint64_t>();
+                    i.max = i.min;
+                    if (take('.')) {
+                        need('.');
+                        i.max = number<uint64_t>();
+                    }
+                    need(']');
+                    if (i.max < i.min)
+                        fail("InvalidArgument", "Gap maximum precedes minimum");
+                    return node;
+                }
+                if (take('@')) {
+                    i.op = Op::Capture;
+                    need('(');
+                    i.id = capture();
+                    need(')');
+                    return node;
+                }
+                if (source.substr(pos, 5) == "rel32" || source.substr(pos, 4) == "rel8" || source.substr(pos, 5) == "ptr64") {
+                    const auto name = identifier();
+                    Encoding encoding;
+                    if (name == "rel32")
+                        encoding = Encoding::SignedRelative32LE;
+                    else if (name == "rel8")
+                        encoding = Encoding::SignedRelative8LE;
+                    else if (name == "ptr64")
+                        encoding = Encoding::AbsolutePointer64LE;
+                    else
+                        fail("InvalidReferencePolicy", "Unknown reference: " + name);
+                    i.op = Op::Reference;
+                    need('(');
+                    i.id = capture();
+                    int64_t adjustment = 0;
+                    if (take(',')) {
+                        auto arg = identifier();
+                        if (arg != "target_add" || encoding == Encoding::AbsolutePointer64LE)
+                            fail("InvalidReferencePolicy", "Unsupported reference parameter");
+                        need('=');
+                        adjustment = number<int64_t>();
+                    }
+                    need(')');
+                    i.reference = Reference(encoding, adjustment);
+                    // `:follow` may follow whitespace; otherwise the position is
+                    // restored so whitespace before a quantifier is still seen.
+                    const size_t after = pos;
+                    ws();
+                    if (pos < source.size() && source[pos] == ':') {
+                        ++pos;
                         if (identifier() != "follow")
                             fail("InvalidModifier", "Unknown modifier");
                         i.continuation = Continuation::Target;
-                        if (take(':'))
+                        const size_t end = pos;
+                        ws();
+                        if (pos < source.size() && source[pos] == ':')
                             fail("InvalidModifier", "Repeated modifier");
-                    }
-                    nodes.push_back(std::move(node));
+                        pos = end;
+                    } else
+                        pos = after;
+                    return node;
                 }
-                return nodes;
+                ws();
+                if (pos + 2 > source.size())
+                    fail("InvalidSyntax", "Expected a two-nibble byte");
+                i.op = Op::Byte;
+                for (int n = 0; n < 2; ++n) {
+                    char c = source[pos++];
+                    int h = hex(c);
+                    if (c != '?' && h < 0)
+                        fail("InvalidSyntax", "Expected a hex nibble or ?");
+                    i.mask = uint8_t((i.mask << 4) | (c == '?' ? 0 : 15));
+                    i.value = uint8_t((i.value << 4) | (h < 0 ? 0 : h));
+                }
+                return node;
             }
             std::vector<Node> parse() {
                 auto nodes = sequence();
@@ -313,6 +958,21 @@ namespace maml::v1 {
             for (const auto& n : nodes) {
                 if (n.branches.empty()) {
                     code.push_back(n.instruction);
+                    continue;
+                }
+                if (n.ladder) {
+                    // Greedy: each Split falls through into the next iteration
+                    // and offers the common exit as the alternative.
+                    std::vector<size_t> splits;
+                    for (const auto& iteration : n.branches) {
+                        splits.push_back(code.size());
+                        Instruction i;
+                        i.op = Op::Split;
+                        code.push_back(i);
+                        lower(iteration, code);
+                    }
+                    for (auto at : splits)
+                        code[at].target = code.size();
                     continue;
                 }
                 std::vector<size_t> exits;
@@ -341,34 +1001,51 @@ namespace maml::v1 {
     class Pattern {
         std::vector<std::string> schema_;
         std::vector<detail::Instruction> code_;
+        std::vector<detail::InsnToken> tokens_;
+        std::vector<std::string> vars_;
+        // An exact run that starts `lo..hi` bytes after the match start. A
+        // window comes from instruction tokens (1..15) and bounded gaps.
         struct Seed {
-            size_t offset;
+            size_t lo, hi;
             std::vector<uint8_t> bytes;
         };
+        static constexpr size_t max_seed_window = 64;
         // Read only the compiled control flow. Never infer reference semantics from text.
         std::vector<Seed> seeds() const {
             using detail::Op;
             std::vector<Seed> out;
-            size_t offset = 0;
+            size_t lo = 0, hi = 0;
+            auto advance = [&](uint64_t min, uint64_t max) {
+                if (max - min > max_seed_window - (hi - lo) || max > (SIZE_MAX >> 1) - hi)
+                    return false;
+                lo += size_t(min);
+                hi += size_t(max);
+                return true;
+            };
             for (size_t pc = 0; pc < code_.size();) {
                 const auto& i = code_[pc];
                 if (i.op == Op::Byte && i.mask == 255) {
-                    Seed s{ offset, {} };
+                    Seed s{ lo, hi, {} };
                     while (pc < code_.size() && code_[pc].op == Op::Byte && code_[pc].mask == 255) {
                         s.bytes.push_back(code_[pc++].value);
-                        ++offset;
+                        ++lo, ++hi;
                     }
                     out.push_back(std::move(s));
                     continue;
                 }
+                bool ok = true;
                 if (i.op == Op::Capture) {
                 } else if (i.op == Op::Byte)
-                    ++offset;
+                    ok = advance(1, 1);
                 else if (i.op == Op::Reference && i.continuation == Continuation::Sequential)
-                    offset += i.reference.width();
-                else if (i.op == Op::Gap && i.min == i.max && i.min <= SIZE_MAX - offset)
-                    offset += size_t(i.min);
+                    ok = advance(i.reference.width(), i.reference.width());
+                else if (i.op == Op::Gap)
+                    ok = advance(i.min, i.max);
+                else if (i.op == Op::Insn)
+                    ok = advance(1, 15);
                 else
+                    ok = false;
+                if (!ok)
                     break;
                 ++pc;
             }
@@ -377,7 +1054,7 @@ namespace maml::v1 {
 
     public:
         explicit Pattern(std::string_view source) {
-            detail::Parser parser(source, schema_);
+            detail::Parser parser(source, schema_, tokens_, vars_);
             auto ast = parser.parse();
             detail::lower(ast, code_);
             code_.push_back({});
@@ -390,6 +1067,9 @@ namespace maml::v1 {
         std::optional<std::string> generalize(const Pattern& other) const {
             using detail::Op;
             if (schema_ != other.schema_ || code_.size() != other.code_.size())
+                return std::nullopt;
+            // Quantified captures (fn[0]) are expansion output, not source syntax.
+            if (std::any_of(schema_.begin(), schema_.end(), [](const std::string& n) { return n.find('[') != std::string::npos; }))
                 return std::nullopt;
             std::string out;
             constexpr char hex[] = "0123456789ABCDEF";
@@ -438,6 +1118,10 @@ namespace maml::v1 {
             }
             return out;
         }
+        // Compiled operations; pipelines bound their total.
+        size_t operation_count() const {
+            return code_.size();
+        }
         size_t fixed_literal_count() const {
             return size_t(std::count_if(code_.begin(), code_.end(), [](const detail::Instruction& i) {
                 return i.op == detail::Op::Byte && i.mask == 255;
@@ -447,9 +1131,11 @@ namespace maml::v1 {
             locate::Seed best;
             size_t count = SIZE_MAX;
             for (const auto& s : seeds()) {
+                if (s.lo != s.hi) // a located seed needs a fixed offset
+                    break;
                 const auto n = locate::count_up_to(image, s.bytes, count);
                 if (n < count) {
-                    best.offset = s.offset;
+                    best.offset = s.lo;
                     best.bytes = s.bytes;
                     count = n;
                 }
@@ -468,6 +1154,8 @@ namespace maml::v1 {
                     width = 1;
                 else if (i.op == detail::Op::Gap)
                     width = i.max;
+                else if (i.op == detail::Op::Insn)
+                    width = 15; // longest x86-64 instruction
                 else if (i.op == detail::Op::Reference) {
                     if (i.continuation == Continuation::Target)
                         return UINT64_MAX;
@@ -478,7 +1166,10 @@ namespace maml::v1 {
             }
             return bound;
         }
-        std::optional<Match> match_at(const Image& image, uint64_t start, size_t work_limit = 1000000, uint64_t end_min = 0, uint64_t end_max = UINT64_MAX) const {
+        std::optional<Match> match_at(const Image& image, uint64_t start, size_t work_limit = 1000000, uint64_t end_min = 0, uint64_t end_max = UINT64_MAX,
+            const std::map<uint64_t, uint64_t>* boundaries = nullptr) const {
+            if (!boundaries)
+                boundaries = image.instructions;
             using detail::Op;
             if (start > image.bytes.size())
                 return std::nullopt;
@@ -486,11 +1177,27 @@ namespace maml::v1 {
                 size_t pc;
                 uint64_t cursor;
                 std::vector<std::optional<Value>> captures;
+                std::vector<std::string_view> vars;
             };
-            std::vector<State> stack{ { 0, start, std::vector<std::optional<Value>>(schema_.size()) } };
+            std::vector<State> stack{ { 0, start, std::vector<std::optional<Value>>(schema_.size()), std::vector<std::string_view>(vars_.size()) } };
+            // Code only jumps forward, so a (pc, cursor) reached again was fully
+            // explored and failed. Without register variables the outcome does
+            // not depend on the path (captures never decide success), so a
+            // revisit is pruned. Only long searches pay for the set.
+            const size_t budget = work_limit;
+            const uint64_t stride = uint64_t(image.bytes.size()) + 1;
+            const bool memo = vars_.empty() && code_.size() <= UINT64_MAX / stride;
+            std::unordered_set<uint64_t> seen;
+            auto revisit = [&](size_t pc, uint64_t cursor) {
+                return memo && budget - work_limit > MAML_MEMO_AFTER_STEPS && !seen.insert(uint64_t(pc) * stride + cursor).second;
+            };
             while (!stack.empty()) {
                 State s = std::move(stack.back());
                 stack.pop_back();
+                // A Split checks its own state, so a state resumed at one is not
+                // recorded twice.
+                if (code_[s.pc].op != Op::Split && s.cursor < stride && revisit(s.pc, s.cursor))
+                    continue;
                 for (;;) {
                     if (!work_limit--)
                         throw Error("ResourceLimit", "Match execution budget exhausted");
@@ -512,6 +1219,8 @@ namespace maml::v1 {
                         continue;
                     }
                     if (i.op == Op::Split) {
+                        if (s.cursor < stride && revisit(s.pc - 1, s.cursor))
+                            break;
                         if (stack.size() >= 1024)
                             throw Error("ResourceLimit", "Checkpoint limit exceeded");
                         State other = s;
@@ -540,6 +1249,20 @@ namespace maml::v1 {
                     }
                     if (s.cursor >= image.bytes.size())
                         break;
+                    if (i.op == Op::Insn) {
+                        const auto di = decode::decode_one(image.bytes.data() + size_t(s.cursor), image.bytes.size() - size_t(s.cursor));
+                        if (!di || !di->length)
+                            break;
+                        if (boundaries) {
+                            const auto known = boundaries->find(s.cursor);
+                            if (known == boundaries->end() || known->second - known->first != di->length)
+                                break;
+                        }
+                        if (!detail::token_matches(tokens_[i.id], *di, address, s.captures, s.vars))
+                            break;
+                        s.cursor += di->length;
+                        continue;
+                    }
                     if (i.op == Op::Byte) {
                         if ((image.bytes[size_t(s.cursor)] & i.mask) != i.value)
                             break;
@@ -576,10 +1299,11 @@ namespace maml::v1 {
             }
             return std::nullopt;
         }
-        std::vector<Match> find_all(const Image& image, size_t limit = 0, bool exhaustive = false) const {
+        std::vector<Match> find_all(const Image& image, size_t limit = 0, bool exhaustive = false,
+            const std::map<uint64_t, uint64_t>* boundaries = nullptr) const {
             std::vector<Match> matches;
             auto accept = [&](uint64_t offset) {
-                if (auto m = match_at(image, offset))
+                if (auto m = match_at(image, offset, 1000000, 0, UINT64_MAX, boundaries))
                     matches.push_back(std::move(*m));
                 return limit && matches.size() >= limit;
             };
@@ -587,24 +1311,34 @@ namespace maml::v1 {
             if (!exhaustive && !choices.empty()) {
                 if (image.bytes.empty())
                     return matches;
+                // Cost of a seed: its hits times the starts each hit implies.
                 const Seed* best = nullptr;
-                size_t count = SIZE_MAX;
+                size_t cost = SIZE_MAX;
                 for (const auto& s : choices) {
                     if (s.bytes.size() > image.bytes.size())
                         return matches;
-                    const size_t c = locate::count_up_to(image.bytes, s.bytes, count);
-                    if (c < count) {
-                        best = &s;
-                        count = c;
-                    }
-                    if (!count)
+                    const size_t width = s.hi - s.lo + 1;
+                    const size_t c = locate::count_up_to(image.bytes, s.bytes, cost / width + 1);
+                    if (!c)
                         return matches;
+                    if (c <= SIZE_MAX / width && c * width < cost) {
+                        best = &s;
+                        cost = c * width;
+                    }
                 }
                 if (best) {
+                    // Hits ascend, so starts are tried once each and in order.
+                    uint64_t next = 0;
                     locate::detail::scan_literal(image.bytes.data(), image.bytes.data() + image.bytes.size(),
                         best->bytes.data(), best->bytes.size(), [&](const uint8_t* at) {
-                            size_t pos = size_t(at - image.bytes.data());
-                            return pos >= best->offset && accept(pos - best->offset);
+                            const size_t pos = size_t(at - image.bytes.data());
+                            if (pos < best->lo)
+                                return false;
+                            for (uint64_t start = std::max<uint64_t>(next, pos < best->hi ? 0 : pos - best->hi); start <= pos - best->lo; ++start)
+                                if (accept(start))
+                                    return true;
+                            next = std::max<uint64_t>(next, pos - best->lo + 1);
+                            return false;
                         });
                     return matches;
                 }

@@ -21,10 +21,10 @@ def test_code_address_references(base, with_call, tmp_path, cli_executable):
         data[24:29] = b'\xE8' + struct.pack('<i', target - 29)
     image = Image(data, base=base, code=[(0, 128), (0, 128)])
     expected = [base + site for site in ([8, 24, 96] if with_call else [8, 96])]
-    for query in [Pipeline('bytes("CC") -> xrefs'),
-                  PipelineBuilder().bytes('CC').xrefs().build()]:
+    for query in [Pipeline('bytes("CC") -> xrefs -> all'),
+                  PipelineBuilder().bytes('CC').xrefs().all().build()]:
         assert [v.value for v in query.run(image).values] == expected
-    calls = Pipeline('bytes("CC") -> callers').run(image)
+    calls = Pipeline('bytes("CC") -> callers -> all').run(image)
     assert [v.value for v in calls.values] == ([base + 24] if with_call else [])
 
     # Run the same metadata through the native CLI (buffer-relative addresses).
@@ -33,7 +33,7 @@ def test_code_address_references(base, with_call, tmp_path, cli_executable):
     manifest = tmp_path / 'ranges.txt'
     manifest.write_text('size 128\ncode 0 128\ncode 0 128\n')
     result = subprocess.run([cli_executable('mamlpipe'), str(binary), '--ranges',
-                             str(manifest), 'bytes("CC") -> xrefs'],
+                             str(manifest), 'bytes("CC") -> xrefs -> all'],
                             text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
     assert f'values={len(expected)}' in result.stdout

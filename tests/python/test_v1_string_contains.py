@@ -5,11 +5,11 @@ from maml import v1
 def test_contains_returns_enclosing_starts_once_case_sensitive():
     data = b'PrefixNeedleNeedle\0OtherNeedleSuffix\0needleLower\0'
     image = v1.Image(data, base=0x1000, rodata=[(0,len(data))])
-    result = v1.Pipeline('str("Needle", match="contains")').run(image)
+    result = v1.Pipeline('str("Needle", match="contains") -> all').run(image)
     assert [v.value for v in result.values] == [0x1000, 0x1013]
     assert not v1.Pipeline('str("Needle")').run(image).ok
     assert v1.Pipeline('str("PrefixNeedleNeedle", match="exact")').run(image) == v1.Pipeline('str("PrefixNeedleNeedle")').run(image)
-    assert v1.PipelineBuilder().str('Needle', match_mode='contains').build().run(image) == result
+    assert v1.PipelineBuilder().str('Needle', match_mode='contains').all().build().run(image) == result
 
 
 def test_contains_xrefs_targets_start_not_substring():

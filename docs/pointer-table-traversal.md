@@ -1,5 +1,7 @@
 # Design: absolute-pointer table traversal
 
+> Note: the `unique` and `insn` pipeline stages mentioned below were removed; a pipeline now yields exactly one value (see the README). This document is a historical design record.
+
 Status: implemented in the working tree; validation is recorded in
 [build validation](build-validation.md). The objective is
 to locate callbacks stored beside name pointers using composable pipeline
@@ -11,11 +13,9 @@ through an analysis adapter.
 ```text
 str("PitchUpStart")
     -> ptrrefs
-    -> unique
     -> offset(8)
     -> read_ptr
     -> func:strict
-    -> unique
 ```
 
 For a record `{const char* name; void* callback;}`, `ptrrefs` yields the storage
@@ -69,7 +69,7 @@ Reject other value types. Match records must first be projected to addresses;
 this stage does not silently discard their capture schemas.
 
 Underflow, overflow, and results outside the image are execution errors; do not
-silently drop an invalid record and let a later `unique` pass on the survivors.
+silently drop an invalid record and let the single-result check pass on the survivors.
 One-past-end is outside the image. Sort and deduplicate resulting values.
 
 ### `read_ptr`
@@ -83,8 +83,8 @@ A truncated read, missing mapping, or mapped destination outside the image is
 an execution error. Return no successful partial result. This deliberately
 fails more strictly than scanning arbitrary bytes in `ptrrefs`: these slots
 were explicitly selected for dereference. Sort and deduplicate outputs;
-multiple selected records may resolve to one callback. Use `unique` before
-`read_ptr` when record identity must be unique.
+multiple selected records may resolve to one callback. Use `all` before
+`read_ptr` to inspect record identity.
 
 Terminal `read(8)` remains a scalar read. `ptr64(name)` remains a raw absolute
 capture. Neither acquires implicit mapping behavior.
@@ -137,8 +137,8 @@ Synthetic regressions must cover:
 
 - The example above at zero and nonzero logical bases, explicit custom mapping,
   and raw pointer values above 4 GiB.
-- Multiple distinct records retained by `ptrrefs`; `unique` rejects them before
-  dereference, even when callbacks are equal.
+- Multiple distinct records retained by `ptrrefs`; callbacks that are equal
+  deduplicate to one result after dereference.
 - Writable data, rodata, unaligned slots, overlapping ranges, excluded code,
   section boundaries, truncated slots, and empty/missing metadata.
 - Unmapped pointers never becoming addresses; selected unreadable or unmapped

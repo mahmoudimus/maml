@@ -2,7 +2,6 @@
 #pragma once
 #include "generate.hpp"
 #include "v1.hpp"
-#include "v1_insn.hpp"
 
 namespace maml::v1 {
     struct Trace {
@@ -29,11 +28,11 @@ namespace maml::v1 {
             uint64_t number = 0;
             int64_t displacement = 0;
             std::optional<Pattern> pattern;
-            std::optional<InsnSpec> insn;
-            InstructionDecode decoding = InstructionDecode::Metadata;
-            bool within = false; // insn: decode a cursor window of `number` bytes, not whole functions
+            bool within = false;
         };
         std::vector<Stage> stages_;
+        bool all_ = false;                     // `all`: keep every result
+        std::optional<std::string> implicit_;  // the one capture of a final match stage
         static bool in(std::span<const maml::generate::Range> ranges, uint64_t a) {
             for (auto r : ranges)
                 if (r.begin <= a && a < r.end)
@@ -56,6 +55,7 @@ namespace maml::v1 {
                     throw Error("InvalidSyntax", std::string("Expected '") + c + "'", p);
             };
             bool matches = false;
+            size_t operations = 0;
             std::vector<std::string> schema;
             while (true) {
                 ws();
@@ -65,7 +65,7 @@ namespace maml::v1 {
                 Stage s;
                 s.name = std::string(source.substr(begin, p - begin));
                 const bool directional = s.name == "before" || s.name == "after";
-                const bool text = directional || s.name == "str" || s.name == "bytes" || s.name == "find" || s.name == "capture" || s.name == "insn";
+                const bool text = directional || s.name == "str" || s.name == "bytes" || s.name == "find" || s.name == "capture";
                 const bool numeric = s.name == "nth" || s.name == "limit" || s.name == "read" || s.name == "offset";
                 if (text || numeric) {
                     need('(');
@@ -136,8 +136,7 @@ namespace maml::v1 {
                     }
                     if (s.name == "str" && s.string_match == "contains" && s.argument.empty())
                         throw Error("InvalidArgument", "contains requires a nonempty needle", p);
-                    if (directional || s.name == "insn") {
-                        bool decode_set = false;
+                    if (directional) {
                         ws();
                         while (p < source.size() && source[p] == ',') {
                             ++p;
@@ -158,28 +157,15 @@ namespace maml::v1 {
                                 auto parsed = std::from_chars(source.data() + start, source.data() + p, s.number);
                                 if (start == p || parsed.ec != std::errc{})
                                     throw Error("InvalidArgument", "within must be an unsigned 64-bit integer", start);
-                            } else if (key == "decode" && s.name == "insn") {
-                                if (decode_set)
-                                    throw Error("InvalidArgument", "Repeated decode", p);
-                                decode_set = true;
-                                need('"');
-                                size_t start = p;
-                                while (p < source.size() && source[p] != '"')
-                                    ++p;
-                                const auto mode = source.substr(start, p - start);
-                                need('"');
-                                if (mode != "metadata" && mode != "linear")
-                                    throw Error("InvalidArgument", "decode must be metadata or linear", start);
-                                s.decoding = mode == "linear" ? InstructionDecode::Linear : InstructionDecode::Metadata;
                             } else
                                 throw Error("InvalidArgument", "Unknown stage option", key_begin);
                             ws();
                         }
-                        if (directional && !s.within)
+                        if (!s.within)
                             throw Error("InvalidArgument", "Expected within=N", p);
                     }
                     need(')');
-                } else if (s.name != "xrefs" && s.name != "func" && s.name != "callers" && s.name != "unique" && s.name != "ptrrefs" && s.name != "read_ptr")
+                } else if (s.name != "xrefs" && s.name != "func" && s.name != "callers" && s.name != "all" && s.name != "ptrrefs" && s.name != "read_ptr")
                     throw Error("InvalidSyntax", "Unknown pipeline stage: " + s.name, p);
                 const size_t modifier_begin = p;
                 ws();
@@ -204,11 +190,11 @@ namespace maml::v1 {
                     throw Error("InvalidSyntax", "A pipeline must start with exactly one source", begin);
                 if (s.name == "bytes" || s.name == "find" || directional) {
                     s.pattern.emplace(s.argument);
+                    // One expansion budget for the whole pipeline, not per pattern.
+                    operations += s.pattern->operation_count();
+                    if (operations > (size_t(1) << 18))
+                        throw Error("ResourceLimit", "Pipeline patterns exceed 262144 operations", begin);
                     schema = s.pattern->schema();
-                    matches = true;
-                } else if (s.name == "insn") {
-                    s.insn = InsnSpec::parse(s.argument);
-                    schema = { s.insn->capture };
                     matches = true;
                 } else if (s.name == "capture") {
                     if (!matches)
@@ -217,16 +203,27 @@ namespace maml::v1 {
                         throw Error("UnknownCapture", "Unknown capture: " + s.argument, begin);
                     matches = false;
                     schema.clear();
-                } else if (s.name != "unique" && s.name != "nth" && s.name != "limit") {
+                } else if (s.name != "all" && s.name != "nth" && s.name != "limit") {
                     matches = false;
                     schema.clear();
                 }
+                if (all_)
+                    throw Error("InvalidSyntax", "all must be the last stage", begin);
+                all_ = s.name == "all";
                 stages_.push_back(std::move(s));
                 ws();
                 if (p == source.size())
                     break;
                 need('-');
                 need('>');
+            }
+            // A pipeline yields one value. A final match stage yields its only
+            // capture, or its start address when it declares none.
+            if (matches && !all_) {
+                if (schema.size() > 1)
+                    throw Error("InvalidSyntax", "Result is ambiguous: end with capture(\"name\")", p);
+                if (schema.size() == 1)
+                    implicit_ = schema.front();
             }
         }
         PipelineResult run(const Image& image, std::span<const maml::generate::Range> code = {},
@@ -242,6 +239,8 @@ namespace maml::v1 {
                 if (!inserted && it->second != ins.end)
                     throw Error("InvalidArgument", "Conflicting instruction lengths");
             }
+            // Instruction tokens only match on these trusted boundaries.
+            const auto* boundaries = instruction_ends.empty() ? image.instructions : &instruction_ends;
             maml::generate::Image indexed{ image.bytes, code, rodata, functions };
             maml::generate::validate_functions(indexed);
             PipelineResult r;
@@ -266,12 +265,7 @@ namespace maml::v1 {
                 Trace trace;
                 trace.stage = s.name + (s.modifier.empty() ? "" : ":" + s.modifier);
                 trace.into = before;
-                if (s.name == "unique") {
-                    const size_t observed = count();
-                    if (observed != 1)
-                        throw Error(
-                            "Cardinality",
-                            "unique requires exactly one element (found " + std::to_string(observed) + ")");
+                if (s.name == "all") {
                 } else if (s.name == "nth" || s.name == "limit") {
                     auto select = [&](auto& items) {
                         if (s.name == "limit") {
@@ -295,7 +289,7 @@ namespace maml::v1 {
                     r.schema.clear();
                     r.is_matches = false;
                 } else if (s.name == "bytes") {
-                    r.matches = s.pattern->find_all(image);
+                    r.matches = s.pattern->find_all(image, 0, false, boundaries);
                     r.schema = s.pattern->schema();
                     r.is_matches = true;
                 } else {
@@ -431,8 +425,8 @@ namespace maml::v1 {
                                 const auto extent = s.pattern->sequential_extent_bound();
                                 lo = end_min > extent ? end_min - extent : 0;
                             } else {
-                                auto ins = instruction_ends.find(anchor);
-                                if (ins == instruction_ends.end())
+                                const auto ins = boundaries ? boundaries->find(anchor) : instruction_ends.end();
+                                if (!boundaries || ins == boundaries->end())
                                     throw Error("MissingMetadata", "after requires an instruction range at every anchor");
                                 lo = ins->second;
                                 hi = lo + std::min<uint64_t>(s.number, image.bytes.size() - lo);
@@ -442,7 +436,7 @@ namespace maml::v1 {
                                     continue;
                                 if (++attempts > 1000000)
                                     throw Error("ResourceLimit", "Directional search exceeds 1000000 start attempts");
-                                if (auto m = s.pattern->match_at(image, at, 1000000, end_min, end_max)) {
+                                if (auto m = s.pattern->match_at(image, at, 1000000, end_min, end_max, boundaries)) {
                                     emitted.insert(at);
                                     r.matches.push_back(std::move(*m));
                                 }
@@ -463,106 +457,13 @@ namespace maml::v1 {
                                     scopes.insert({ span.begin, span.end });
                         for (auto [lo, hi] : scopes)
                             for (uint64_t at = lo; at < std::min<uint64_t>(hi, image.bytes.size()); ++at)
-                                if (auto m = s.pattern->match_at(image, at))
+                                if (auto m = s.pattern->match_at(image, at, 1000000, 0, UINT64_MAX, boundaries))
                                     r.matches.push_back(std::move(*m));
                         std::sort(r.matches.begin(), r.matches.end(), [](const Match& a, const Match& b) {
                             return a.offset < b.offset;
                         });
                         r.is_matches = true;
                         r.schema = s.pattern->schema();
-                    } else if (s.name == "insn") {
-                        if (s.decoding == InstructionDecode::Metadata && instruction_ends.empty())
-                            throw Error("MissingMetadata", "insn requires instruction metadata; decode=\"linear\" is explicit speculative decoding");
-                        if (functions.empty() && !s.within)
-                            throw Error("MissingMetadata", "insn requires function metadata without within");
-                        if (s.decoding == InstructionDecode::Metadata) {
-                            uint64_t last_end = 0;
-                            for (auto [begin, end] : instruction_ends) {
-                                if (begin < last_end)
-                                    throw Error("InvalidInstructionMetadata", "Overlapping instruction metadata");
-                                last_end = end;
-                            }
-                        }
-                        const auto& spec = *s.insn;
-                        std::vector<maml::generate::Range> coverage;
-                        for (const auto& f : functions)
-                            coverage.insert(coverage.end(), f.spans.begin(), f.spans.end());
-                        std::sort(coverage.begin(), coverage.end(), [](auto a, auto b) {
-                            return a.begin < b.begin;
-                        });
-                        auto crosses_span = [&](uint64_t at, uint64_t known_end) {
-                            auto next = std::upper_bound(coverage.begin(), coverage.end(), at,
-                                [](uint64_t a, auto span) {
-                                    return a < span.begin;
-                                });
-                            if (next != coverage.begin() && at < std::prev(next)->end)
-                                return known_end > std::prev(next)->end;
-                            return next != coverage.end() && next->begin < known_end;
-                        };
-                        struct Window {
-                            uint64_t lo, starts_end, decode_end;
-                            auto operator<=>(const Window&) const = default;
-                        };
-                        std::set<Window> scopes;
-                        for (auto at : inputs) {
-                            if (s.within) {
-                                if (at >= image.bytes.size())
-                                    throw Error("InvalidAddress", "Anchor outside image");
-                                if (s.decoding == InstructionDecode::Metadata && !instruction_ends.contains(at))
-                                    throw Error("InvalidInstructionBoundary", "insn window anchor is not a known instruction boundary");
-                                uint64_t limit = image.bytes.size();
-                                if (auto f = maml::generate::enclosing_function(indexed, at))
-                                    for (auto span : f->spans)
-                                        if (span.begin <= at && at < span.end)
-                                            limit = std::min<uint64_t>(limit, span.end);
-                                const auto remaining = limit - at;
-                                const auto count = std::min<uint64_t>(s.number, remaining - 1) + 1;
-                                scopes.insert({ at, at + count, limit });
-                            } else if (auto f = maml::generate::enclosing_function(indexed, at))
-                                for (auto span : f->spans)
-                                    scopes.insert({ span.begin, span.end, span.end });
-                        }
-                        std::set<std::pair<uint64_t, unsigned>> emitted;
-                        auto emit = [&](uint64_t at, const decode::Instruction& di) {
-                            for (const auto& m : di.memory) {
-                                if (!spec.matches(di, m) || !emitted.insert({ at, m.index }).second)
-                                    continue;
-                                Match hit{ at, { spec.capture }, {} };
-                                hit.captures.push_back({ spec.capture, spec.displacement_address
-                                                                           ? address(at + m.disp_offset)
-                                                                           : Value{ std::bit_cast<uint64_t>(m.displacement), "DisplacementValue", "scalar" } });
-                                r.matches.push_back(std::move(hit));
-                            }
-                        };
-                        for (auto [lo, starts_end, decode_end] : scopes) {
-                            const uint64_t end = std::min<uint64_t>(decode_end, image.bytes.size());
-                            if (s.decoding == InstructionDecode::Metadata) {
-                                for (auto it = instruction_ends.lower_bound(lo); it != instruction_ends.end() && it->first < starts_end; ++it) {
-                                    const auto [at, known_end] = *it;
-                                    if (known_end > end)
-                                        throw Error("InvalidInstructionMetadata", "Instruction crosses a function span boundary");
-                                    if (crosses_span(at, known_end))
-                                        throw Error("InvalidInstructionMetadata", "Instruction crosses its owning function span boundary");
-                                    auto di = decode::decode_one(image.bytes.data() + size_t(at), size_t(known_end - at));
-                                    if (!di || di->length != known_end - at)
-                                        throw Error("InvalidInstructionMetadata", "Instruction metadata disagrees with decoded length");
-                                    emit(at, *di);
-                                }
-                            } else {
-                                for (uint64_t at = lo; at < std::min(starts_end, end);) {
-                                    auto di = decode::decode_one(image.bytes.data() + size_t(at), size_t(end - at));
-                                    if (!di || !di->length)
-                                        break;
-                                    emit(at, *di);
-                                    at += di->length;
-                                }
-                            }
-                        }
-                        std::stable_sort(r.matches.begin(), r.matches.end(), [](const Match& a, const Match& b) {
-                            return a.offset < b.offset;
-                        });
-                        r.is_matches = true;
-                        r.schema = { spec.capture };
                     } else if (s.name == "func") {
                         if (functions.empty())
                             throw Error("MissingMetadata", "func requires function metadata");
@@ -629,6 +530,24 @@ namespace maml::v1 {
                 trace.out = count();
                 r.trace.push_back(std::move(trace));
             }
+            if (all_)
+                return r;
+            if (r.is_matches) {
+                if (implicit_)
+                    r.values = project(r.schema, r.matches, *implicit_);
+                else {
+                    for (const auto& m : r.matches)
+                        r.values.push_back(address(m.offset));
+                    std::sort(r.values.begin(), r.values.end());
+                    r.values.erase(std::unique(r.values.begin(), r.values.end()), r.values.end());
+                }
+                r.matches.clear();
+                r.schema.clear();
+                r.is_matches = false;
+            }
+            // No value is a miss; more than one is an ambiguous locator.
+            if (r.values.size() > 1)
+                throw Error("Cardinality", "pipeline requires exactly one result (found " + std::to_string(r.values.size()) + ")");
             return r;
         }
     };
@@ -686,15 +605,6 @@ namespace maml::v1 {
         PipelineBuilder find(std::string_view text) const {
             return append("find(" + quote(text) + ")");
         }
-        PipelineBuilder insn(std::string_view spec, InstructionDecode mode = InstructionDecode::Metadata) const {
-            return insn(spec, std::nullopt, mode);
-        }
-        PipelineBuilder insn(std::string_view spec, std::optional<uint64_t> within, InstructionDecode mode = InstructionDecode::Metadata) const {
-            if (mode != InstructionDecode::Metadata && mode != InstructionDecode::Linear)
-                throw Error("InvalidArgument", "Invalid instruction decode mode");
-            return append("insn(" + quote(spec) + (within ? ", within=" + std::to_string(*within) : "") +
-                          (mode == InstructionDecode::Linear ? ", decode=\"linear\"" : "") + ")");
-        }
         PipelineBuilder before(std::string_view pattern, uint64_t within) const {
             return append("before(" + quote(pattern) + ", within=" + std::to_string(within) + ")");
         }
@@ -727,8 +637,8 @@ namespace maml::v1 {
             }
             throw Error("InvalidModifier", "Unknown function mode");
         }
-        PipelineBuilder unique() const {
-            return append("unique");
+        PipelineBuilder all() const {
+            return append("all");
         }
         PipelineBuilder nth(uint64_t n) const {
             return append("nth(" + std::to_string(n) + ")");

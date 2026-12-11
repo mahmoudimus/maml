@@ -1537,7 +1537,7 @@
       "request": {
         "dialect": "maml-v1",
         "operation": "pipeline",
-        "pipeline": "str(\"PitchUpStart\") -> ptrrefs -> unique -> offset(8) -> read_ptr -> func:strict -> unique",
+        "pipeline": "str(\"PitchUpStart\") -> ptrrefs -> offset(8) -> read_ptr -> func:strict",
         "image": {
           "bytes": "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 50 69 74 63 68 55 70 53 74 61 72 74 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00 00 40 01 00 00 00 60 00 00 40 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
           "base": "0x140000000",
@@ -1826,11 +1826,603 @@
       }
     },
     {
-      "id": "insn_signed_disp8",
+      "id": "pipeline_implicit_capture",
       "request": {
         "dialect": "maml-v1",
         "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read size=4 disp(d)\") -> capture(\"d\")",
+        "pipeline": "bytes(\"E8 rel32(callee)\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x6",
+            "kind": "ResolvedRelativeTarget",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_implicit_capture_deduplicates",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"E8 rel32(callee)\")",
+        "image": {
+          "bytes": "E8 06 00 00 00 E8 01 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0xb",
+            "kind": "ResolvedRelativeTarget",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_implicit_start_address",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"48 8B C4\")",
+        "image": {
+          "bytes": "90 48 8B C4",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x1",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_implicit_start_address_base",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"48 8B C4\")",
+        "image": {
+          "bytes": "90 48 8B C4",
+          "base": "0x1000",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x1001",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_implicit_miss_is_empty",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"48 8B C4\")",
+        "image": {
+          "bytes": "90 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "pipeline_cardinality_start_addresses",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"90\")",
+        "image": {
+          "bytes": "90 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "cardinality_error"
+      }
+    },
+    {
+      "id": "pipeline_cardinality_distinct_targets",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"E8 rel32(callee)\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 E8 02 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "cardinality_error"
+      }
+    },
+    {
+      "id": "pipeline_ambiguous_result",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"E8 rel32(a) rel32(b)\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 02 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "compile_error",
+        "code": "InvalidSyntax"
+      }
+    },
+    {
+      "id": "pipeline_ambiguous_result_resolved",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"E8 rel32(a) rel32(b)\") -> capture(\"b\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 02 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0xb",
+            "kind": "ResolvedRelativeTarget",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_unique_stage_removed",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"90\") -> unique",
+        "image": {
+          "bytes": "90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "compile_error",
+        "code": "InvalidSyntax"
+      }
+    },
+    {
+      "id": "pipeline_all_matches",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"90\") -> all",
+        "image": {
+          "bytes": "90 00 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "matches": [
+          {
+            "offset": "0x0",
+            "captures": {}
+          },
+          {
+            "offset": "0x2",
+            "captures": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_all_match_captures",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"E8 rel32(callee)\") -> all",
+        "image": {
+          "bytes": "E8 01 00 00 00 E8 02 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "matches": [
+          {
+            "offset": "0x0",
+            "captures": {
+              "callee": {
+                "value": "0x6",
+                "kind": "ResolvedRelativeTarget",
+                "space": "image"
+              }
+            }
+          },
+          {
+            "offset": "0x5",
+            "captures": {
+              "callee": {
+                "value": "0xc",
+                "kind": "ResolvedRelativeTarget",
+                "space": "image"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_all_values",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"E8 rel32(callee)\") -> capture(\"callee\") -> all",
+        "image": {
+          "bytes": "E8 01 00 00 00 E8 02 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x6",
+            "kind": "ResolvedRelativeTarget",
+            "space": "image"
+          },
+          {
+            "value": "0xc",
+            "kind": "ResolvedRelativeTarget",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_all_ambiguous_captures",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"E8 rel32(a) rel32(b)\") -> all",
+        "image": {
+          "bytes": "E8 01 00 00 00 02 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "matches": [
+          {
+            "offset": "0x0",
+            "captures": {
+              "a": {
+                "value": "0x6",
+                "kind": "ResolvedRelativeTarget",
+                "space": "image"
+              },
+              "b": {
+                "value": "0xb",
+                "kind": "ResolvedRelativeTarget",
+                "space": "image"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_all_must_be_last",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"90\") -> all -> nth(0)",
+        "image": {
+          "bytes": "90 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "compile_error",
+        "code": "InvalidSyntax"
+      }
+    },
+    {
+      "id": "pipeline_nth_selects_one",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"90\") -> nth(1)",
+        "image": {
+          "bytes": "90 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x1",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_quantifier_indexed_capture",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"(E8 rel32(fn) 90){3}\") -> capture(\"fn[1]\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 90 E8 01 00 00 00 90 E8 01 00 00 00 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0xc",
+            "kind": "ResolvedRelativeTarget",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_quantifier_indexed_ambiguous",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"(E8 rel32(fn) 90){3}\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 90 E8 01 00 00 00 90 E8 01 00 00 00 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "compile_error",
+        "code": "InvalidSyntax"
+      }
+    },
+    {
+      "id": "pipeline_quantifier_count_pinned",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"(E8 rel32(fn) 90){4}\") -> capture(\"fn[3]\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 90 E8 01 00 00 00 90 E8 01 00 00 00 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "pipeline_quantifier_unindexed_optional",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"(E8 rel32(f) 90)?  CC\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 90 CC",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x6",
+            "kind": "ResolvedRelativeTarget",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "pipeline_quantifier_base_name_reserved",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"(E8 rel32(fn)){2} E9 rel32(fn)\")",
+        "image": {
+          "bytes": "E8 01 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "compile_error",
+        "code": "DuplicateCapture"
+      }
+    },
+    {
+      "id": "pipeline_quantifier_unknown_base_name",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"(E8 rel32(fn) 90){2}\") -> capture(\"fn\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 90",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "schema_error",
+        "code": "UnknownCapture"
+      }
+    },
+    {
+      "id": "insn_token_operands",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32, [rcx+0x20]>\")",
+        "image": {
+          "bytes": "8B 41 20 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_negative_displacement",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32, [rcx-8]>\")",
         "image": {
           "bytes": "8B 41 F8 C3",
           "base": "0x0",
@@ -1838,46 +2430,191 @@
           "code": [],
           "rodata": [],
           "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x4"
-                ]
-              ]
-            }
-          ],
-          "instructions": [
-            [
-              "0x0",
-              "0x3"
-            ],
-            [
-              "0x3",
-              "0x4"
-            ]
-          ]
+          "functions": []
         }
       },
       "expect": {
         "status": "ok",
         "values": [
           {
-            "value": "-0x8",
-            "kind": "DisplacementValue",
-            "space": "scalar"
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
           }
         ]
       }
     },
     {
-      "id": "insn_zero_displacement",
+      "id": "insn_token_displacement_mismatch",
       "request": {
         "dialect": "maml-v1",
         "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read disp(d)\") -> capture(\"d\")",
+        "pipeline": "bytes(\"<mov gpr32, [rcx+0x21]>\")",
+        "image": {
+          "bytes": "8B 41 20 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "insn_token_mnemonic_only",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov> C3\")",
+        "image": {
+          "bytes": "8B 41 20 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_operand_count",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32> C3\")",
+        "image": {
+          "bytes": "8B 41 20 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "insn_token_any_instruction",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<*> C3\")",
+        "image": {
+          "bytes": "8B 41 20 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_omitted_index_must_be_absent",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32, [rax+0x10]>\")",
+        "image": {
+          "bytes": "8B 44 88 10 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "insn_token_index_scale",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32, [rax+rcx*4+0x10]>\")",
+        "image": {
+          "bytes": "8B 44 88 10 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_omitted_displacement_must_be_zero",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32, [rcx]>\")",
+        "image": {
+          "bytes": "8B 41 20 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "insn_token_zero_displacement",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32, [rcx]>\")",
         "image": {
           "bytes": "8B 01 C3",
           "base": "0x0",
@@ -1885,25 +2622,290 @@
           "code": [],
           "rodata": [],
           "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x3"
-                ]
-              ]
-            }
-          ],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_conditional_write",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<cmpxchg [rcx+0x20], gpr32>\")",
+        "image": {
+          "bytes": "0F B1 41 20 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_wide_vector_access",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<vmovups vec, [rcx+0x40]>\")",
+        "image": {
+          "bytes": "62 F1 7C 48 10 41 01 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "insn_token_variable_agrees",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov %a, %a>\")",
+        "image": {
+          "bytes": "8B C0",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_variable_disagrees",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov %a, %a>\")",
+        "image": {
+          "bytes": "8B C1",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "insn_token_immediate_width",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<push -1>\")",
+        "image": {
+          "bytes": "6A FF",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_immediate_does_not_fit",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<push 0xFF>\")",
+        "image": {
+          "bytes": "6A FF",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "insn_token_relative_capture",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<call rel(t)>\")",
+        "image": {
+          "bytes": "E8 01 00 00 00 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x6",
+            "kind": "ResolvedRelativeTarget",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_quantified_skip",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"90 <*>{0..2} C3\")",
+        "image": {
+          "bytes": "90 8B 41 20 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_optional",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"90 <mov gpr32, [rcx+0x20]>? C3\")",
+        "image": {
+          "bytes": "90 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": []
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_gs_only_when_spelled",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr64, [*]>\")",
+        "image": {
+          "bytes": "65 48 8B 04 25 28 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": [],
           "instructions": [
             [
               "0x0",
-              "0x2"
-            ],
+              "0x9"
+            ]
+          ]
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": []
+      }
+    },
+    {
+      "id": "insn_token_gs_spelled",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr64, qword gs:[0x28]>\")",
+        "image": {
+          "bytes": "65 48 8B 04 25 28 00 00 00",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": [],
+          "instructions": [
             [
-              "0x2",
-              "0x3"
+              "0x0",
+              "0x9"
             ]
           ]
         }
@@ -1913,222 +2915,47 @@
         "values": [
           {
             "value": "0x0",
-            "kind": "DisplacementValue",
-            "space": "scalar"
+            "kind": "CursorAddress",
+            "space": "image"
           }
         ]
       }
     },
     {
-      "id": "insn_stack_excluded",
+      "id": "insn_token_unsupported_syntax",
       "request": {
         "dialect": "maml-v1",
         "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read disp(d)\") -> capture(\"d\")",
+        "pipeline": "bytes(\"<mov gpr32, dword ptr [rcx]>\")",
         "image": {
-          "bytes": "8B 44 24 20 C3",
+          "bytes": "8B 01",
           "base": "0x0",
           "pointer_map": [],
           "code": [],
           "rodata": [],
           "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x5"
-                ]
-              ]
-            }
-          ],
-          "instructions": [
-            [
-              "0x0",
-              "0x4"
-            ],
-            [
-              "0x4",
-              "0x5"
-            ]
-          ]
+          "functions": []
         }
       },
       "expect": {
-        "status": "ok",
-        "values": []
+        "status": "compile_error",
+        "code": "InvalidSyntax"
       }
     },
     {
-      "id": "insn_stack_explicit",
+      "id": "insn_token_mid_instruction_without_ranges",
       "request": {
         "dialect": "maml-v1",
         "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read base=stack disp(d)\") -> capture(\"d\")",
+        "pipeline": "bytes(\"<mov gpr32, [rcx+0x20]>\")",
         "image": {
-          "bytes": "8B 44 24 20 C3",
+          "bytes": "48 B8 8B 41 20 00 00 00 00 00 C3",
           "base": "0x0",
           "pointer_map": [],
           "code": [],
           "rodata": [],
           "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x5"
-                ]
-              ]
-            }
-          ],
-          "instructions": [
-            [
-              "0x0",
-              "0x4"
-            ],
-            [
-              "0x4",
-              "0x5"
-            ]
-          ]
-        }
-      },
-      "expect": {
-        "status": "ok",
-        "values": [
-          {
-            "value": "0x20",
-            "kind": "DisplacementValue",
-            "space": "scalar"
-          }
-        ]
-      }
-    },
-    {
-      "id": "insn_index_excluded",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read disp(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "8B 44 88 10 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x5"
-                ]
-              ]
-            }
-          ],
-          "instructions": [
-            [
-              "0x0",
-              "0x4"
-            ],
-            [
-              "0x4",
-              "0x5"
-            ]
-          ]
-        }
-      },
-      "expect": {
-        "status": "ok",
-        "values": []
-      }
-    },
-    {
-      "id": "insn_index_explicit",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read index=any disp(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "8B 44 88 10 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x5"
-                ]
-              ]
-            }
-          ],
-          "instructions": [
-            [
-              "0x0",
-              "0x4"
-            ],
-            [
-              "0x4",
-              "0x5"
-            ]
-          ]
-        }
-      },
-      "expect": {
-        "status": "ok",
-        "values": [
-          {
-            "value": "0x10",
-            "kind": "DisplacementValue",
-            "space": "scalar"
-          }
-        ]
-      }
-    },
-    {
-      "id": "insn_operand_address",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read disp_addr(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "8B 41 F8 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x4"
-                ]
-              ]
-            }
-          ],
-          "instructions": [
-            [
-              "0x0",
-              "0x3"
-            ],
-            [
-              "0x3",
-              "0x4"
-            ]
-          ]
+          "functions": []
         }
       },
       "expect": {
@@ -2143,173 +2970,11 @@
       }
     },
     {
-      "id": "insn_conditional_write",
+      "id": "insn_token_boundary_rejects_mid_instruction",
       "request": {
         "dialect": "maml-v1",
         "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"write size=4 disp(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "0F B1 41 20 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x5"
-                ]
-              ]
-            }
-          ],
-          "instructions": [
-            [
-              "0x0",
-              "0x4"
-            ],
-            [
-              "0x4",
-              "0x5"
-            ]
-          ]
-        }
-      },
-      "expect": {
-        "status": "ok",
-        "values": [
-          {
-            "value": "0x20",
-            "kind": "DisplacementValue",
-            "space": "scalar"
-          }
-        ]
-      }
-    },
-    {
-      "id": "insn_64_byte_access",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read size=64 disp(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "62 F1 7C 48 10 41 01 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x8"
-                ]
-              ]
-            }
-          ],
-          "instructions": [
-            [
-              "0x0",
-              "0x7"
-            ],
-            [
-              "0x7",
-              "0x8"
-            ]
-          ]
-        }
-      },
-      "expect": {
-        "status": "ok",
-        "values": [
-          {
-            "value": "0x40",
-            "kind": "DisplacementValue",
-            "space": "scalar"
-          }
-        ]
-      }
-    },
-    {
-      "id": "insn_bad_metadata",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read disp(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "8B 41 20 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x4"
-                ]
-              ]
-            }
-          ],
-          "instructions": [
-            [
-              "0x0",
-              "0x2"
-            ]
-          ]
-        }
-      },
-      "expect": {
-        "status": "execution_error",
-        "code": "InvalidInstructionMetadata"
-      }
-    },
-    {
-      "id": "insn_missing_metadata",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read disp(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "8B 41 20 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x4"
-                ]
-              ]
-            }
-          ]
-        }
-      },
-      "expect": {
-        "status": "execution_error",
-        "code": "MissingMetadata"
-      }
-    },
-    {
-      "id": "insn_mid_instruction_anchor",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"8B 41 20\") -> insn(\"read disp(d)\", within=0) -> capture(\"d\")",
+        "pipeline": "bytes(\"<mov gpr32, [rcx+0x20]>\")",
         "image": {
           "bytes": "48 B8 8B 41 20 00 00 00 00 00 C3",
           "base": "0x0",
@@ -2317,17 +2982,7 @@
           "code": [],
           "rodata": [],
           "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0xb"
-                ]
-              ]
-            }
-          ],
+          "functions": [],
           "instructions": [
             [
               "0x0",
@@ -2341,132 +2996,72 @@
         }
       },
       "expect": {
-        "status": "execution_error",
-        "code": "InvalidInstructionBoundary"
+        "status": "ok",
+        "values": []
       }
     },
     {
-      "id": "insn_linear_stops_on_failure",
+      "id": "insn_token_boundary_accepts_known_start",
       "request": {
         "dialect": "maml-v1",
         "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read disp(d)\", decode=\"linear\") -> capture(\"d\")",
+        "pipeline": "bytes(\"<mov gpr32, [rcx+0x20]>\")",
         "image": {
-          "bytes": "06 8B 41 20 C3",
+          "bytes": "8B 41 20 C3",
           "base": "0x0",
           "pointer_map": [],
           "code": [],
           "rodata": [],
           "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x5"
-                ]
-              ]
-            }
+          "functions": [],
+          "instructions": [
+            [
+              "0x0",
+              "0x3"
+            ],
+            [
+              "0x3",
+              "0x4"
+            ]
+          ]
+        }
+      },
+      "expect": {
+        "status": "ok",
+        "values": [
+          {
+            "value": "0x0",
+            "kind": "CursorAddress",
+            "space": "image"
+          }
+        ]
+      }
+    },
+    {
+      "id": "insn_token_boundary_length_must_agree",
+      "request": {
+        "dialect": "maml-v1",
+        "operation": "pipeline",
+        "pipeline": "bytes(\"<mov gpr32, [rcx+0x20]>\")",
+        "image": {
+          "bytes": "8B 41 20 C3",
+          "base": "0x0",
+          "pointer_map": [],
+          "code": [],
+          "rodata": [],
+          "data": [],
+          "functions": [],
+          "instructions": [
+            [
+              "0x0",
+              "0x2"
+            ]
           ]
         }
       },
       "expect": {
         "status": "ok",
         "values": []
-      }
-    },
-    {
-      "id": "insn_duplicate_size",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read size=4 size=16 disp(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "8B 41 20 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x4"
-                ]
-              ]
-            }
-          ]
-        }
-      },
-      "expect": {
-        "status": "compile_error",
-        "code": "InvalidArgument"
-      }
-    },
-    {
-      "id": "insn_lea_size_rejected",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"lea size=4 disp(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "48 8D 41 20 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x5"
-                ]
-              ]
-            }
-          ]
-        }
-      },
-      "expect": {
-        "status": "compile_error",
-        "code": "InvalidArgument"
-      }
-    },
-    {
-      "id": "insn_old_capture_rejected",
-      "request": {
-        "dialect": "maml-v1",
-        "operation": "pipeline",
-        "pipeline": "bytes(\"C3\") -> insn(\"read @(d)\") -> capture(\"d\")",
-        "image": {
-          "bytes": "8B 41 20 C3",
-          "base": "0x0",
-          "pointer_map": [],
-          "code": [],
-          "rodata": [],
-          "data": [],
-          "functions": [
-            {
-              "entry": "0x0",
-              "spans": [
-                [
-                  "0x0",
-                  "0x4"
-                ]
-              ]
-            }
-          ]
-        }
-      },
-      "expect": {
-        "status": "compile_error",
-        "code": "InvalidArgument"
       }
     }
   ]

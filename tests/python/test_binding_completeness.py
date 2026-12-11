@@ -155,7 +155,7 @@ def test_every_stageresult_field_is_populated(img):
 def test_every_pipelineresult_field_is_populated(img):
     """Two runs, because no single pipeline can make every field non-default.
     """
-    matches = v1.Pipeline('bytes("55 @(entry) 48 89 E5")').run(img)
+    matches = v1.Pipeline('bytes("55 @(entry) 48 89 E5") -> all').run(img)
     values = v1.Pipeline('bytes("55 48 89 E5") -> read(4)').run(img)
     seen = {f: False for f in py_fields(v1.PipelineResult)}
     for r in (matches, values):

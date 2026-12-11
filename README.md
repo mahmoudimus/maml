@@ -27,16 +27,19 @@ str("SomeStringAnchor")
     -> xrefs
     -> func
     -> find("E8 rel32(init) [3..5] 48 85 C0")
-    -> capture("init")
-    -> unique
 ```
 
+A pipeline yields one value. This one ends in a pattern with a single capture,
+so its result is `init`; a miss is an empty result and several distinct
+results are a `Cardinality` error.
+
 See [build validation](docs/build-validation.md) for the current verification
-results. The implementation passes all 81 supplied v1 conformance vectors;
+results. The implementation passes all 113 supplied v1 conformance vectors;
 those finite cases do not establish complete language coverage.
 
-The pattern language remains byte-oriented. The optional `insn` pipeline stage
-filters decoded x86-64 memory operands; it does not infer object types or data flow.
+The pattern language is byte-oriented. Optional instruction tokens such as
+`<mov gpr32, [rcx+disp(field)]>` decode x86-64 at the cursor; they do not infer
+object types or data flow.
 
 ## Contents
 
@@ -65,7 +68,7 @@ assert hit.offset == 0
 assert hit.capture("callee").value == 6
 
 result = v1.Pipeline(
-    'bytes("E8 rel32(callee):follow CC") -> capture("callee") -> unique'
+    'bytes("E8 rel32(callee):follow CC")'
 ).run(image)
 assert result.ok and result.values[0].value == 6
 ```
@@ -75,7 +78,8 @@ exactly that buffer offset; `find(image)` returns the first match;
 `find_all(image, limit=0)` returns all matches. `exhaustive=True` disables seed
 selection for differential checks. A match contains its buffer offset and an
 immutable dictionary of present captures. `capture(name)` returns a
-`CaptureValue(value, kind, space)` or `None` for a declared absent capture;
+`CaptureValue(value, kind, space, site)` (`site` is `None` except for a
+instruction token's `disp(name)`) or `None` for a declared absent capture;
 unknown names raise `SchemaError`.
 
 `v1.Image(data, base=0, pointer_map={}, code=(), rodata=(), functions=(), instructions=(), data_ranges=())` takes an
@@ -154,8 +158,6 @@ stable during a scan.
 | `str("text", match="contains")` | Starts of indexed strings containing the text; requires rodata |
 | `bytes("pattern")` | Match records across the image |
 | `find("pattern")` | Match records starting within enclosing functions; requires function ranges |
-| `insn("spec", within=N)` | Memory-operand matches at known instruction starts within the inclusive forward window |
-| `insn("spec")` | Memory-operand matches in all owned function spans |
 | `before("pattern", within=N)` | All matches ending 0..N bytes before each anchor |
 | `after("pattern", within=N)` | All matches starting 0..N bytes after each anchor instruction ends |
 | `capture("name")` | Present named values, deduplicated by value, kind, and space |
@@ -167,7 +169,7 @@ stable during a scan.
 | `ptrrefs` | Absolute-pointer storage addresses in supplied non-code data ranges |
 | `offset(N)` | Checked signed displacement of image-address values |
 | `read_ptr` | Read and explicitly map a little-endian 64-bit pointer |
-| `unique` | Exactly one current record or value; otherwise an error |
+| `all` | Last stage only: skip the implicit result and the cardinality check; return the previous stage's records or values |
 | `nth(N)` | Zero-based selection; out-of-range yields no results |
 | `limit(N)` | First N results |
 | `read(N)` | Little-endian scalars of width 1, 2, 4, or 8 |
@@ -184,10 +186,30 @@ modifiers are compile errors, and successful traces retain the modifier name.
 A pipeline starts with exactly one `str` or `bytes` source. `bytes` and `find`
 produce records regardless of whether their patterns declare captures. Address
 transforms use record offsets; `capture` explicitly selects a named value.
-`nth`, `limit`, and `unique` preserve the current type and capture schema.
-Unlike the unversioned pipeline, `read` may be followed by selectors such as
-`unique`; its output has kind `ReadValue` and space `scalar`. Scalars and absolute
+`nth`, `limit`, and `all` preserve the current type and capture schema.
+`read` output has kind `ReadValue` and space `scalar`. Scalars and absolute
 pointer captures cannot feed address transforms without explicit conversion.
+
+Every pipeline yields exactly one value:
+
+- Values are deduplicated first (sorted set).
+- Zero values is an empty result (`ok` is false). It is a miss, not an error.
+- More than one value raises `Error("Cardinality", "pipeline requires exactly one result (found N)")`.
+- If the last stage is `bytes`, `find`, `before` or `after`, the result is
+  implicit. A pattern with one capture yields that capture, as if the pipeline
+  ended in `capture("x")`. A pattern with none yields each match's start
+  address (`CursorAddress`, image space). A pattern with several captures is a
+  compile error, `InvalidSyntax`: `Result is ambiguous: end with capture("name")`.
+- `all` is a terminal stage that skips both the implicit result and the
+  cardinality check. It returns whatever the previous stage produced, matches
+  or values. It must be last (`InvalidSyntax` otherwise). Use it to enumerate.
+
+After `run`, the result is values (`is_matches` false), except with `all`.
+Two call sites sharing a target yield one value from
+`bytes("E8 rel32(c)")`, because the results are the deduplicated targets.
+`bytes("E8")` yields each site's address, so two sites are a `Cardinality`
+error. Use `nth(0)` to pick one, or end with `all` (`limit(N) -> all`) to keep
+several; `limit(N)` alone still leaves N results for the cardinality check.
 
 String indexing and xref discovery use the same byte-analysis helpers as the
 [current pipeline](#current-locator-pipelines), including the six-byte printable
@@ -199,7 +221,8 @@ final cursor. Metadata ranges do not constitute disassembler proof.
 Results have `kind` (`matches` or `values`), `schema`, `matches`, `values`, and a
 `trace` of stage/input/output counts. `ok` means a nonempty result. Ordinary
 misses return empty results; malformed input raises `CompileError`, unknown
-captures raise `SchemaError`, and failed `unique` raises `CardinalityError`.
+captures raise `SchemaError`, and two or more distinct results raise
+`CardinalityError`.
 Missing metadata and resource exhaustion raise `ExecutionError`. Compiler
 errors carry a `code` and native parser `position`. C++ reports `maml::v1::Error`
 with the same code and position.
@@ -283,11 +306,9 @@ Use explicit slot traversal for `{const char* name; void* callback;}` tables:
 ```text
 str("PitchUpStart")
     -> ptrrefs
-    -> unique
     -> offset(8)
     -> read_ptr
     -> func:strict
-    -> unique
 ```
 
 `ptrrefs` scans complete little-endian 64-bit slots at every byte offset in the
@@ -310,15 +331,15 @@ pointer_stage := "ptrrefs" | "read_ptr" | "offset" "(" signed_int64 ")"
 ```
 
 ```python
-query = (v1.PipelineBuilder().str("PitchUpStart").ptrrefs().unique()
-         .offset(8).read_ptr().func(strict=True).unique().build())
+query = (v1.PipelineBuilder().str("PitchUpStart").ptrrefs()
+         .offset(8).read_ptr().func(strict=True).build())
 image = v1.Image.from_pe(path)  # maps stored VAs to logical addresses, base=0
 result = query.run(image)
 ```
 
 ```cpp
-auto query = maml::v1::PipelineBuilder().str("PitchUpStart").ptrrefs().unique()
-    .offset(8).read_ptr().func(maml::v1::FunctionMode::Strict).unique().build();
+auto query = maml::v1::PipelineBuilder().str("PitchUpStart").ptrrefs()
+    .offset(8).read_ptr().func(maml::v1::FunctionMode::Strict).build();
 auto result = query.run(image, code, rodata, functions, instructions, data_ranges);
 ```
 
@@ -342,8 +363,9 @@ C++ `Trace` includes `pointer_stats`, `searched_ranges`, `candidates`, `mapped`,
 has a required fourth field, `pointer_stats`: `None` for ordinary stages or a
 dictionary containing those counts, searched buffer ranges, and `output`.
 `mamlpipe --trace` prints the same statistics. A candidate is a complete scan
-slot, not necessarily a plausible or matching pointer. `unique` before
-`read_ptr` checks record identity; after dereference, equal callbacks deduplicate.
+slot, not necessarily a plausible or matching pointer. Several slots that
+dereference to the same callback deduplicate to one result; end the pipeline
+before `read_ptr` with `all` to inspect the slots.
 
 ### String matching modes
 
@@ -355,7 +377,6 @@ str("DeferredInputEventChange", match="contains")
     -> xrefs
     -> nth(0)
     -> func
-    -> unique
 ```
 
 Both modes return each matching **enclosing string's start** once, sorted by
@@ -382,13 +403,13 @@ provided through the Python builder, are rejected during pipeline compilation:
 ```python
 query = (v1.PipelineBuilder()
          .str("DeferredInputEventChange", match_mode="contains")
-         .xrefs().nth(0).func().unique().build())
+         .xrefs().nth(0).func().build())
 ```
 
 ```cpp
 const auto query = maml::v1::PipelineBuilder()
     .str("DeferredInputEventChange", maml::v1::StringMatch::Contains)
-    .xrefs().nth(0).func().unique().build();
+    .xrefs().nth(0).func().build();
 ```
 
 ### Directional searches
@@ -399,11 +420,12 @@ str("ClearScripts")
     -> before("E8 rel32(callee)", within=32)
 ```
 
-This returns all matching call-site records, sorted by offset. It does not select
-only the nearest call. `within` is required, is an unsigned 64-bit integer, and
+The matching call-site records are sorted by offset; the nearest call is not
+selected. The pipeline's result is the one `callee` target, so two different
+callees raise `Cardinality`. End with `-> all` to get the records instead.
+`within` is required, is an unsigned 64-bit integer, and
 measures the intervening byte distance, inclusively. `within=0` requires
-adjacency. Append `-> capture("callee")` to project called targets; append
-`-> unique` at the desired stage to require one match or one projected value.
+adjacency.
 
 The grammar additions are:
 
@@ -460,91 +482,49 @@ const auto query = maml::v1::PipelineBuilder().str("ClearScripts").xrefs()
 // .after("E8 rel32(callee)", 32) requires anchor instruction ranges.
 ```
 
-### Instruction-aware operand matching
+### Instruction tokens for operand locators
 
-`insn` decodes x86-64 instructions and returns one match per qualifying memory
-operand. The match offset is the instruction start. Use it to constrain an access
-near a known semantic anchor, rather than infer field identity from access width:
+An instruction token inside a pattern replaces the former `insn` stage. It
+decodes one instruction at the cursor and matches its operands, so a byte
+pattern can locate an operand by the instructions around it:
 
 ```python
-query = (v1.PipelineBuilder().bytes("E8 rel32(callee)")
-         .insn("read size=16 base=rcx index=none disp(field)", within=32)
-         .unique().capture("field").build())
-# image.instructions must describe actual instruction ranges.
-field = query.run(image).values[0].value  # signed Python int
+query = v1.Pipeline(
+    'bytes("83 F8 FF 74 15 8B C0 <movzx gpr32, gpr8> '
+    '<mov gpr32, [r9+rax*4+disp(field)]> E8")')
+field = query.run(image).values[0]
+assert field.kind == "DisplacementValue"
+assert field.site is not None  # image address of the mov instruction
 ```
 
 ```cpp
-auto query = maml::v1::PipelineBuilder().bytes("E8 rel32(callee)")
-    .insn("read size=16 base=rcx index=none disp(field)", 32)
-    .unique().capture("field").build();
-auto result = query.run(image, code, rodata, functions, instructions);
-int64_t field = result.values.at(0).as_signed();
+auto query = maml::v1::Pipeline(
+    "bytes(\"83 F8 FF 74 15 8B C0 <movzx gpr32, gpr8> "
+    "<mov gpr32, [r9+rax*4+disp(field)]> E8\")");
+int64_t field = query.run(image).values.at(0).as_signed();
 ```
 
-The spec contains exactly one access keyword (`read`, `write`, `lea`, or `mem`)
-and one capture. `read` and `write` include conditional and read-modify-write
-accesses; `mem` accepts any memory operand but excludes LEA. `lea` matches address
-calculation, and rejects `size=` because it does not read or write memory.
+The pattern declares one capture, `field`, so it is the implicit result. A
+`disp(name)` capture is a `DisplacementValue` in space `scalar`; Python exposes a
+signed integer and C++ `Value::as_signed()` an int64. Its `site` is the image
+address of the instruction that contained it. `site` takes part in ordering and
+equality, so equal displacements at two instructions are two results and the
+pipeline fails with `Cardinality`. Scalars cannot feed address transforms. The
+full token grammar is under [Instruction tokens](#instruction-tokens).
 
-| Constraint | Meaning and default |
-| --- | --- |
-| `size=N` | Access width in bytes: 1, 2, 4, 8, 16, 32 or 64; unconstrained by default |
-| `base=nonstack` | Default: GPR bases excluding RSP/RBP and their aliases; no proof of an object pointer |
-| `base=any`, `base=gpr`, `base=stack`, `base=none` | Explicitly broaden or select the base class |
-| `base=rcx`, `base=rip`, etc. | Exact decoded register name, including address-size variants such as ECX |
-| `index=none` | Default: no index register; `index=any` or an exact GPR index selects indexed addressing |
-| `operand=explicit` | Default: explicit memory operands; `operand=any` includes implicit/hidden operands |
-| `operand=N` | Exact zero-based decoded operand index, including register and hidden operands |
-| `mnemonic=mov` | Optional exact lowercase mnemonic |
-| `disp(name)` | Capture the signed decoded displacement, including zero without an encoded displacement |
-| `disp_addr(name)` | Capture the logical address of the encoded displacement; absent fields do not match |
-
-Duplicate constraints, unknown values, malformed identifiers, and multiple
-captures are compile errors. `@(name)` and `cursor` are not instruction-spec
-syntax. In byte patterns, `@(name)` retains its current-address meaning.
-
-`disp` produces kind `DisplacementValue` in space `scalar`. Python exposes a
-signed integer; C++ `Value::as_signed()` exposes int64 while `.value` retains the
-raw 64-bit storage used by existing address APIs. Scalars cannot feed address
-transforms. `disp_addr` produces `CursorAddress` in image space. Encoded width
-and decoded displacement differ: a disp8 can be negative or scaled by an EVEX
-tuple. Reading four bytes at a captured operand address is not a general way to
-recover its displacement; use `disp` for the semantic value.
-
-Default `decode="metadata"` requires `image.instructions`. It visits only
-provided starts and verifies each selected instruction's decoded length.
-Overlapping ranges, length mismatches, and instructions crossing a function
-span are execution errors. Metadata can contain gaps; those gaps are not decoded.
-For `within=N`, the input must itself be a known instruction start. Eligible
-starts are `[input, input+N]`, inclusive, clipped to the containing function span
-when available; the final instruction can extend beyond the start window.
-Without `within`, enclosing function metadata is required and all owned spans
-are searched without bridging gaps. Overlapping windows emit each operand once.
-
-If instruction metadata is unavailable, opt into speculative linear decoding:
-
-```python
-query = v1.PipelineBuilder().bytes("E8 ?? ?? ?? ??").insn(
-    "read size=4 disp(field)", within=32, decode="linear"
-).build()
-```
-
-```cpp
-auto query = maml::v1::PipelineBuilder().bytes("E8 ?? ?? ?? ??")
-    .insn("read size=4 disp(field)", 32, maml::v1::InstructionDecode::Linear).build();
-```
-
-Linear decoding starts at the anchor (or each function span start) and stops at
-the first invalid/truncated encoding. It never resynchronizes byte by byte.
-Starting inside an immediate or decoding embedded data can still yield valid
-instructions; this mode supplies no boundary proof. A supplied boundary list is
-also only as trustworthy as its producer, even when lengths agree.
-
-Place `unique` before `capture` to assert exactly one operand match. Placing it
-after `capture` asserts one distinct displacement: several sites using the same
-offset can pass that assertion. Neither proves object-field identity or data flow;
-use semantic anchors and independent-build verification for that purpose.
+Boundaries. Without instruction ranges, a token decodes whatever bytes are at the
+cursor, including a start inside an immediate or in embedded data; it supplies
+no boundary proof. When a pipeline runs with instruction ranges (Python
+`Image(instructions=...)`, the `instructions` argument of `Pipeline::run`, C++
+`Image::instructions`, or `instruction A B` manifest lines), a token only
+matches at a known instruction start, and only with the recorded length. A
+supplied list is as trustworthy as its producer. An empty Python list or an
+empty `Pipeline::run` span means no ranges (speculative decoding); a C++
+`Image::instructions` that points to an empty map means no known starts, so no
+token matches. Ranges must be non-empty, inside the image, and agree on each
+start's length (`InvalidArgument` otherwise). Neither mode proves
+object-field identity or data flow; use semantic anchors and independent-build
+verification for that purpose.
 
 ### Multiline pipelines and declarative builders
 
@@ -563,8 +543,6 @@ query = v1.Pipeline("""
         -> xrefs
         -> func:loose
         -> find("E8 rel32(init) [3..5] 48 85 C0")
-        -> capture("init")
-        -> unique
 """)
 # result = query.run(image)  # image supplies code, rodata, and function ranges
 ```
@@ -580,8 +558,6 @@ const auto query = maml::v1::Pipeline(R"pipeline(
         -> xrefs
         -> func:loose
         -> find("E8 rel32(init) [3..5] 48 85 C0")
-        -> capture("init")
-        -> unique
 )pipeline");
 // auto result = query.run(image, code, rodata, functions);
 ```
@@ -597,8 +573,6 @@ query = (
     .xrefs()
     .func(strict=False)
     .find("E8 rel32(init) [3..5] 48 85 C0")
-    .capture("init")
-    .unique()
     .build()
 )
 # result = query.run(image)  # image supplies code, rodata, and function ranges
@@ -614,13 +588,12 @@ const auto query = maml::v1::PipelineBuilder()
     .xrefs()
     .func(maml::v1::FunctionMode::Loose)
     .find("E8 rel32(init) [3..5] 48 85 C0")
-    .capture("init")
-    .unique()
     .build();
 // auto result = query.run(image, code, rodata, functions);
 ```
 
-Both builders also expose `bytes`, `callers`, `nth`, `limit`, and `read`.
+Both builders also expose `bytes`, `callers`, `nth`, `limit`, `all`, and `read`.
+There is no `unique` or `insn` builder method.
 Python `.func()` selects plain `func`, `strict=True` selects `func:strict`,
 and `strict=False` selects `func:loose`. C++ uses `FunctionMode::Default`,
 `Strict`, or `Loose`. Each method returns a new builder, so prefixes can be
@@ -634,7 +607,7 @@ and metadata requirements are identical to textual pipelines.
 ```sh
 mamlscan image.bin 'E8 rel32(callee):follow CC' --capture callee
 mamlpipe image.bin --ranges ranges.txt \
-    'bytes("E8 rel32(callee)") -> capture("callee") -> unique'
+    'bytes("E8 rel32(callee)")'
 mamlpipe --batch pipelines.tsv --image image.bin --ranges ranges.txt
 python tools/check_conformance.py --adapter python -m maml.v1_adapter
 ```
@@ -652,8 +625,8 @@ V1 batch output prefixes each result with the job name and a tab.
 ### Enumeration, grammar, and execution bounds
 
 The frontend accepts whitespace-separated operations, two-nibble bytes (`??`,
-`F?`, and `?F` included), parenthesized alternatives, and the operations in the
-[normative table](#pattern-operations). Capture names use letters/underscores
+`F?`, and `?F` included), parenthesized alternatives, quantifiers, instruction
+tokens, and the operations in the [normative table](#pattern-operations). Capture names use letters/underscores
 followed by letters, digits, or underscores. Gap bounds are unsigned decimal;
 `target_add` is signed decimal with an optional minus. Pipeline strings support
 `\"`, `\\`, `\n`, `\t`, and `\xHH`. Comments and punctuation from the unversioned
@@ -668,8 +641,14 @@ compiled instructions up to uncertain control flow and uses the existing SIMD
 scanner. Patterns without a usable seed fall back to exhaustive starts.
 
 Patterns and pipelines are limited to 65,536 UTF-8 source bytes; patterns allow
-64 nested groups and 256 declared captures. A match attempt permits 1,000,000
-instruction steps and 1,024 pending checkpoints. Exceeding a bound raises a
+64 nested groups and 256 declared captures (counted after quantifier
+expansion), 64 `%` register variables, and at most 8 operands per instruction
+token. A quantifier repeats at most 256 times, and expansion may emit at
+most 262,144 operations; the patterns of one pipeline share that limit. A match
+attempt permits 1,000,000 instruction steps and 1,024 pending checkpoints. A
+long attempt in a pattern without `%` variables skips states it has already
+explored (pattern position and cursor), so each state costs at most once per
+attempt. Exceeding a bound raises a
 resource error, never a normal miss. C++ callers may override the instruction
 budget passed to `match_at`. There is no wall-clock or whole-scan time guarantee.
 
@@ -729,7 +708,7 @@ sorts and deduplicates its output; positional selection is ascending address
 order, not discovery order.
 
 ```text
-str "SomeStringAnchor" -> xref -> func -> unique
+str "SomeStringAnchor" -> xref -> func
 bytes "48 89 5C 24 08 57" -> func -> callers -> nth 0
 ```
 
@@ -743,7 +722,6 @@ bytes "48 89 5C 24 08 57" -> func -> callers -> nth 0
 | `func` | Addresses; requires function ranges | Enclosing function entries; addresses outside known functions are dropped |
 | `func:loose` | Same as `func` | Explicit spelling of the default behavior |
 | `func:strict` | Same as `func` | Enclosing entries, but fails if any resulting entry was not already in the input set |
-| `unique` | Address set | Same set if its size is exactly one; otherwise an error |
 | `nth K` | Address set | Zero-based K-th address; out-of-range selection yields an empty result |
 | `limit N` | Address set | First N addresses in ascending order |
 | `read N` | Addresses; N is 1, 2, 4, or 8 | Little-endian values loaded at those addresses; must be the last stage |
@@ -771,7 +749,7 @@ RIP-relative LEA sites taking its address; `callers` returns only direct call
 sites. Rodata targets retain indexed RIP-relative LEA lookup. Results are sorted
 and deduplicated. A target in neither code nor rodata is an error rather than an
 assumed data reference. This expansion can change `nth(0)` selection or make
-`xrefs -> unique` fail; use `callers` when only direct calls are intended.
+a one-result pipeline over `xrefs` fail; use `callers` when only direct calls are intended.
 
 `func` locates an enclosing entry; it does not prove that its input was already
 an entry. Use `func:strict` to assert that property, and inspect `trace.moved`.
@@ -789,7 +767,7 @@ bytes "F7 80" -> func -> find "F7 80 ' ? ? 00 00" -> read 4
 This captures the field immediately after `F7 80` and reads its four-byte value.
 `read` drops out-of-bounds reads instead of truncating them. Values are sorted
 and deduplicated too, so multiple addresses containing the same number yield
-one result. No stage, including `unique`, may follow `read` in the current parser.
+one result. Later stages take the read values like any other values.
 
 | Result field | Meaning |
 | --- | --- |
@@ -805,8 +783,8 @@ missing function or section metadata. Python also exposes `result.failed` and
 `result.values`; accessing `.values` on an address result raises `ValueError`.
 Python trace entries use `into` for the C++ field named `in`.
 
-A failed `unique` points back to the start of the current run of stages whose
-output count was not one. It need not point at `unique` itself. The trace helps
+A failed cardinality check points back to the start of the current run of
+stages whose output count was not one. The trace helps
 locate where ambiguity or an empty result first appeared; do not infer the
 failed-stage index from trace length. A rejected `func:strict` includes its
 movement counts in the trace.
@@ -856,7 +834,7 @@ returns matches first and projects named captures explicitly.
 ### mamlpipe CLI and range manifests
 
 ```sh
-mamlpipe image.bin --ranges ranges.txt 'bytes "48 8B C4" -> unique' --trace
+mamlpipe image.bin --ranges ranges.txt 'bytes("48 8B C4")' --trace
 mamlpipe --batch pipelines.tsv --image image.bin --ranges ranges.txt
 ```
 
@@ -1140,12 +1118,93 @@ contracts independently of C++, Cython, or Python.
 | `rel32(name)` | Decode a signed little-endian 32-bit relative target and capture it |
 | `ptr64(name)` | Read and capture a little-endian unsigned 64-bit pointer value |
 | `:follow` | Continue at the preceding reference's target |
+| `X{3}` | Exactly three repetitions of the preceding operation or group |
+| `X{1..4}` | One through four repetitions, inclusive; extra repetitions are tried greedily |
+| `(...)?` / `<...>?` | Optional group or instruction token (same as `{0..1}`) |
+| `<mov a, b>` | Decode one x86-64 instruction; mnemonic and exactly these operands |
+| `<mov>` | Decode one instruction with that mnemonic and any operands |
+| `<*>` | Exactly one decodable instruction of any kind |
 
 A reference consumes its encoded operand. Without `:follow`, matching continues
 immediately after that operand. With `:follow`, matching continues at the target
 and MUST NOT implicitly return. Unknown or repeated modifiers and modifiers on
-non-reference operations MUST be compile errors. No operation infers an opcode
-or decodes a complete instruction.
+non-reference operations MUST be compile errors. Byte operations never infer an
+opcode; only instruction tokens decode, and only at the cursor.
+
+### Quantifiers and indexed captures
+
+A quantifier attaches directly to the operation or group before it, with no
+whitespace. `{n}` and `{m..n}` repeat it; the maximum must be between 1 and 256.
+`?` is the same as `{0..1}` and is recognized only right after a group `)` or an
+instruction token `>`, and not before a hex nibble or another `?`, so `(AA)??` is
+a group followed by a wildcard byte.
+
+Captures inside an atom that can repeat (maximum above 1) are declared once per
+iteration: `rel32(fn)` inside `{3}` declares `fn[0]`, `fn[1]` and `fn[2]`;
+nested quantifiers put the outer index first (`x[1][0]`). The base name stays
+reserved, so `fn` cannot be declared again in the same pattern. Under `?`,
+`{0..1}` and `{1}` names are not indexed. Captures from optional iterations that
+did not match are absent. Pin the count when an index names an identity:
+`(48 8D 05 rel32(fn) 48 89 05 [4]){122}` fails to match if an entry is inserted,
+instead of silently shifting `fn[46]`. Select one entry with `capture("fn[46]")`.
+
+### Instruction tokens
+
+`<...>` decodes one instruction at the cursor and advances by its length. It needs
+a build with `MAML_ENABLE_INSN`; otherwise compilation fails with
+`UnsupportedFeature`.
+
+- `<*>` matches any instruction.
+- `<mov>` (mnemonic only) matches that mnemonic with any operands.
+- `<mov a, b>` matches that mnemonic with exactly that many operands.
+- `<movzx|movsx gpr32, byte [nonstack+disp(f)]>` accepts any of the listed
+  mnemonics with the same operands. Use it where the alternatives share a
+  capture: a capture may be declared only once, so `(<movzx ...disp(f)> |
+  <movsx ...disp(f)>)` is a `DuplicateCapture` error.
+
+The operands are the ones Intel syntax displays, including the accumulator in
+`add rax, imm`, the `cl` in a shift, and the opmask of an EVEX instruction
+(`<vmovups zmm0, k0, zmmword [rax]>` for `62 F1 7C 48 10 00`). A token has at most 8 operands. Mnemonics
+use Zydis spelling. Tokens without captures can also be grouped:
+`(<mov ...> | <movzx ...>)`.
+
+| Operand | Matches |
+| --- | --- |
+| `*` | Any operand |
+| `rax`, `sil`, `xmm0`, `rip` | That register |
+| `gpr`, `gpr8`, `gpr16`, `gpr32`, `gpr64`, `vec` | Any register of that class |
+| `nonstack` | A 64-bit general-purpose register other than `rsp` and `rbp`; `[nonstack+disp(f)]` is a field of an object pointer, not a stack slot |
+| `%a` | A general-purpose register; binds its 64-bit root on first use (`ah`/`bh`/`ch`/`dh` bind themselves), later uses must agree |
+| `%a:nonstack`, `%a:gpr32` | The variable, and this use must also be in that general-purpose class (no whitespace around `:`) |
+| `imm` | Any non-relative immediate |
+| `0x400`, `-1` | One immediate, compared at the instruction's operand width |
+| `rel`, `rel(name)` | A relative branch or call target; `rel(name)` captures it as `ResolvedRelativeTarget` |
+| `[base+index*scale+disp]` | A memory operand |
+| `byte`, `word`, `dword`, `qword`, `tbyte`, `xmmword`, `ymmword`, `zmmword` before `[...]` | Also require that access size |
+| `fs:[...]`, `gs:[...]` | A memory operand with that segment |
+| `[*]` | Any memory operand without an `fs`/`gs` segment (`fs:[*]`, `gs:[*]` for those) |
+
+Variables (`%name`) are pattern-global and general-purpose only, at most 64 per
+pattern. Immediates are compared at the instruction's operand width, so `6A FF`
+is `push -1`, not `push 0xFF`; a literal that does not fit that width never
+matches. A memory operand with an `fs` or `gs` segment matches only when the
+pattern spells the segment. Omitted base and index must be absent and an omitted
+displacement must be zero.
+
+Displacement terms are `disp` (any), `disp(name)` (captured as a
+`DisplacementValue` with `site`), a literal such as `0x14` or `-8`, and, only
+with `rip`, `rel` or `rel(name)` (captured as `ResolvedRelativeTarget`). Capture
+names in a token are not indexed when they appear under `?`.
+
+`ptr` and a trailing `...` operand list are not part of the grammar. `<*>{0..12}` skips up to twelve whole
+instructions. An exact byte run after tokens or bounded gaps still seeds the
+scan when its offset from the match start varies by at most 64 bytes; a pattern
+that opens with a quantifier or alternation has no seed and scans every start
+offset.
+
+When a pipeline supplies instruction ranges, a token matches only at a known
+instruction start with the recorded length; see
+[Instruction tokens for operand locators](#instruction-tokens-for-operand-locators).
 
 ### References and address spaces
 
@@ -1217,7 +1276,7 @@ checkpoint records the state; failure restores it before another path runs.
 Failed alternatives, nested branches, gap retries, and failed references MUST
 NOT leak captures into a successful result.
 
-### Pipelines and uniqueness
+### Pipelines and results
 
 Pipelines compose stages with `->`; arguments use parentheses. `find(pattern)`
 produces match records with offsets and captures. Adding a capture MUST NOT
@@ -1229,13 +1288,21 @@ a declared name, projection drops records where it is absent and retains the
 value, kind, and address space of present captures. It MUST NOT implicitly map
 absolute pointers.
 
-`unique` asserts exactly one element at its stage. Zero or several elements
-are errors; its cardinality error reports the observed count, and it never
-means taking the first. After `find`, it counts match records. After projection
-and deduplication, it counts distinct capture values.
-Distinctness includes kind and address space, not just equal integer bits.
-Thus two call sites sharing a target fail `find(...) -> unique` but can satisfy
-`find(...) -> capture("callee") -> unique`.
+A pipeline yields exactly one value. Values are deduplicated first, by value,
+kind, space and `site`. Zero values is an empty result (a miss, not an error).
+More than one raises `Cardinality` and reports the count; it never means taking
+the first. Use `nth` or `limit` to select, or `all` to return everything.
+
+If the last stage is `bytes`, `find`, `before` or `after`, its pattern
+determines the result. One declared capture is the result, as if
+`capture("x")` followed. No capture yields each match's start address
+(`CursorAddress`, image space). Several captures are a compile error until the
+pipeline ends in `capture("name")`. `all` MUST be the last stage and skips both
+the implicit result and the cardinality check.
+
+Thus two call sites sharing a target yield one result from
+`find("E8 rel32(callee)")` (the target), while `find("E8")` over the same two
+sites raises `Cardinality`: their start addresses differ.
 
 ### Compilation and implementation boundary
 
@@ -1268,8 +1335,8 @@ Compilation and persisted artifacts MUST identify the dialect explicitly as
 The implementation's lexical, enumeration, and resource policies are described
 under [Using MAML v1](#using-maml-v1). The conformance vectors deliberately avoid
 depending on enumeration preferences. Portable compiled-program serialization
-remains outside the current implementation. Instruction-aware matching is an
-optional pipeline extension, not a byte-pattern primitive.
+remains outside the current implementation. Instruction tokens (`<...>`) are an
+optional byte-pattern primitive, available in builds with `MAML_ENABLE_INSN`.
 Implicit equality captures and public cursor-stack operations are outside v1.
 
 ## Build and run
@@ -1284,7 +1351,7 @@ matching with `-DMAML_ENABLE_INSN=ON` before configuring. Link `maml::maml` as
 usual. Installed enabled packages export their static dependency and support
 `find_package(maml REQUIRED COMPONENTS insn)`. Set `MAML_ENABLE_INSN=OFF` for a
 core-only CMake build, or `MAML_ENABLE_INSN=0` in the environment when building a
-core-only Python package. Disabled builds reject `insn` compilation with
+core-only Python package. Disabled builds reject instruction tokens with
 `UnsupportedFeature`; Python exposes `v1.instruction_decoder_available()`.
 Rebuild C++/Cython consumers when changing this build profile and keep it
 consistent across translation units.

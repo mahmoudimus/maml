@@ -4,7 +4,7 @@ import subprocess
 import pytest
 from maml import v1, Function
 
-QUERY = 'str("PitchUpStart") -> ptrrefs -> unique -> offset(8) -> read_ptr -> func:strict -> unique'
+QUERY = 'str("PitchUpStart") -> ptrrefs -> offset(8) -> read_ptr -> func:strict'
 
 
 def fixture(base=0, *, extra=False, callback=0x300, mapping=True):
@@ -22,7 +22,7 @@ def fixture(base=0, *, extra=False, callback=0x300, mapping=True):
 @pytest.mark.parametrize('base', [0, 0x140000000])
 def test_table_text_builder_and_cli(base, tmp_path, cli_executable):
     image = fixture(base)
-    builder = v1.PipelineBuilder().str('PitchUpStart').ptrrefs().unique().offset(8).read_ptr().func(strict=True).unique()
+    builder = v1.PipelineBuilder().str('PitchUpStart').ptrrefs().offset(8).read_ptr().func(strict=True)
     for pipeline in (v1.Pipeline(QUERY), builder.build()):
         result = pipeline.run(image)
         assert [v.value for v in result.values] == [base+0x300]
@@ -43,8 +43,8 @@ def test_table_text_builder_and_cli(base, tmp_path, cli_executable):
 def test_distinct_slots_and_strict_entry():
     image = fixture(extra=True)
     prefix = 'str("PitchUpStart") -> ptrrefs'
-    assert [v.value for v in v1.Pipeline(prefix).run(image).values] == [0x200,0x220]
-    with pytest.raises(v1.CardinalityError): v1.Pipeline(prefix+' -> unique').run(image)
+    assert [v.value for v in v1.Pipeline(prefix+' -> all').run(image).values] == [0x200,0x220]
+    with pytest.raises(v1.CardinalityError): v1.Pipeline(prefix).run(image)
     assert [v.value for v in v1.Pipeline(prefix+' -> offset(8) -> read_ptr').run(image).values] == [0x300]
     with pytest.raises(v1.ExecutionError): v1.Pipeline(QUERY).run(fixture(callback=0x301))
 

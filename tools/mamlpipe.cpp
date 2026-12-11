@@ -3,7 +3,7 @@
 //
 // A pipeline composes the substrate generate.hpp derives from image bytes:
 //
-//     str("text") -> xrefs -> func -> unique
+//     str("text") -> xrefs -> func
 //
 // Discovery aid: find an address so a caller can hand it to generate::verified().
 //
@@ -154,9 +154,11 @@ namespace {
             "\n"
             "stages: str(\"text\") | bytes(\"pattern\") | find(\"pattern\")\n"
             "        | before(\"pattern\", within=N) | after(\"pattern\", within=N)\n"
-            "        | insn(\"read size=4 disp(name)\"[, within=N][, decode=\"linear\"])\n"
             "        | capture(\"name\") | xrefs | callers | func | func:strict | func:loose\n"
-            "        | ptrrefs | offset(N) | read_ptr | unique | nth(N) | limit(N) | read(N),  composed with ->\n"
+            "        | ptrrefs | offset(N) | read_ptr | nth(N) | limit(N) | read(N) | all,  composed with ->\n"
+            "        a pipeline yields exactly one value: a final match stage yields its one capture (or its\n"
+            "        start address if it declares none); no value is a miss, several are a Cardinality error;\n"
+            "        end with all to keep every result. patterns may use instruction tokens <mov gpr, [%%a+disp(d)]>\n"
             "manifest lines: size N | code A B | rodata A B | instruction A B | function ENTRY A B | data A B | base N | pointer RAW LOGICAL\n");
     }
 

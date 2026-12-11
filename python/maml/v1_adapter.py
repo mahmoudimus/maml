@@ -5,7 +5,8 @@ from . import v1
 
 
 def _value(raw):
-    return v1.CaptureValue(int(raw['value'],16),raw['kind'],raw['space'])
+    site = raw.get('site')
+    return v1.CaptureValue(int(raw['value'],16),raw['kind'],raw['space'],None if site is None else int(site,16))
 
 
 def _match(raw, schema):
@@ -15,7 +16,10 @@ def _match(raw, schema):
 def _encode(value):
     if value is None:
         return None
-    return {'value':hex(value.value),'kind':value.kind,'space':value.space}
+    out = {'value':hex(value.value),'kind':value.kind,'space':value.space}
+    if value.site is not None:
+        out['site'] = hex(value.site)
+    return out
 
 
 def _encode_match(match):

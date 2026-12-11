@@ -23,8 +23,8 @@ def test_contiguous_fragment_maps_to_parent_and_find_searches_tail():
     funcs = functions_from_pdata(raw, [Range(0x200,0x500)], buf)
     assert [(f.entry,f.spans) for f in funcs] == [(0x200,((0x200,0x500),))]
     image = v1.Image(buf, functions=funcs)
-    assert v1.Pipeline('bytes("AB CD") -> func -> unique').run(image).values[0].value == 0x200
-    assert v1.Pipeline('bytes("AB CD") -> func -> find("AB CD") -> unique').run(image).matches[0].offset == 0x393
+    assert v1.Pipeline('bytes("AB CD") -> func').run(image).values[0].value == 0x200
+    assert v1.Pipeline('bytes("AB CD") -> func -> find("AB CD") -> all').run(image).matches[0].offset == 0x393
     with pytest.raises(v1.ExecutionError):
         v1.Pipeline('bytes("AB CD") -> func:strict').run(image)
 

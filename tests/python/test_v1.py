@@ -24,12 +24,16 @@ def test_relative_capture_and_follow():
 def test_pipeline_records_projection_and_prevalidation():
     v1 = api()
     image = v1.Image(bytes.fromhex('E8 05 00 00 00 E8 00 00 00 00 CC'), functions=[Function(0, [(0, 11)])])
-    matches = v1.Pipeline('bytes("E8 rel32(callee)")').run(image)
+    matches = v1.Pipeline('bytes("E8 rel32(callee)") -> all').run(image)
     assert len(matches.matches) == 2
-    result = v1.Pipeline('bytes("E8 rel32(callee)") -> capture("callee") -> unique').run(image)
-    assert [v.value for v in result.values] == [10]
-    with pytest.raises(v1.CardinalityError):
-        v1.Pipeline('bytes("E8 rel32(callee)") -> unique').run(image)
+    result = v1.Pipeline('bytes("E8 rel32(callee)") -> capture("callee")').run(image)
+    assert result.kind == 'values' and [v.value for v in result.values] == [10]
+    # A single declared capture is the implicit result (deduplicated).
+    assert v1.Pipeline('bytes("E8 rel32(callee)")').run(image).values == result.values
+    # No capture: each match start address is a result, so two matches fail.
+    with pytest.raises(v1.CardinalityError, match='found 2'):
+        v1.Pipeline('bytes("E8")').run(image)
+    assert not v1.Pipeline('bytes("E8 rel32(callee)") -> limit(0)').run(image).ok
     with pytest.raises(v1.SchemaError):
         v1.Pipeline('bytes("FF @(real)") -> capture("typo")')
 
@@ -41,7 +45,7 @@ def test_pipeline_string_xref_func_find():
     data[16] = 0xCC
     data[32:40] = b'Example\0'
     image = v1.Image(data, code=[(0, 24)], rodata=[(32, 40)], functions=[Function(0, [(0, 12)]), Function(16, [(16, 24)])])
-    result = v1.Pipeline('str("Example") -> xrefs -> func -> find("E8 rel32(init)") -> capture("init") -> unique').run(image)
+    result = v1.Pipeline('str("Example") -> xrefs -> func -> find("E8 rel32(init)") -> capture("init")').run(image)
     assert result.values[0].value == 16
 
 
@@ -82,7 +86,7 @@ def test_rejects_malformed_patterns(text):
 def test_full_width_pipeline_captures_and_branch_absence():
     v1=api()
     image=v1.Image(bytes.fromhex('89 FF FF FF FF FF FF FF FF'))
-    result=v1.Pipeline('bytes("(88 @(a) | 89 ptr64(b))") -> capture("b") -> unique').run(image)
+    result=v1.Pipeline('bytes("(88 @(a) | 89 ptr64(b))") -> capture("b")').run(image)
     assert result.values == (v1.CaptureValue(0xffffffffffffffff,'AbsolutePointerValue','absolute'),)
     assert v1.Pipeline('bytes("(88 @(a) | 89 ptr64(b))") -> capture("a")').run(image).values == ()
     with pytest.raises(v1.CompileError, match='not implicitly mapped'):
@@ -98,16 +102,16 @@ def test_empty_input_still_validates_pipeline_schema():
 def test_pipeline_selection_read_and_callers_with_base():
     v1=api()
     image=v1.Image(bytes.fromhex('E8 01 00 00 00 90 CC'),base=0x1000,code=[(0,7)],functions=[Function(0, [(0, 6)]), Function(6, [(6, 7)])])
-    result=v1.Pipeline('bytes("CC") -> func -> callers -> nth(0) -> read(1) -> unique').run(image)
+    result=v1.Pipeline('bytes("CC") -> func -> callers -> nth(0) -> read(1)').run(image)
     assert result.values[0].value==0xE8
-    assert v1.Pipeline('bytes("??") -> limit(2)').run(image).matches[-1].offset==1
-    assert v1.Pipeline('bytes("??") -> nth(99)').run(image).matches==()
+    assert v1.Pipeline('bytes("??") -> limit(2) -> all').run(image).matches[-1].offset==1
+    assert v1.Pipeline('bytes("??") -> nth(99) -> all').run(image).matches==()
 
 
 def test_scope_find_can_explicitly_follow_outside_function():
     v1=api()
     image=v1.Image(bytes.fromhex('E8 01 00 00 00 90 CC'),functions=[Function(0, [(0, 5)])])
-    result=v1.Pipeline('bytes("E8") -> func -> find("E8 rel32(x):follow CC") -> unique').run(image)
+    result=v1.Pipeline('bytes("E8") -> func -> find("E8 rel32(x):follow CC") -> all').run(image)
     assert result.matches[0].capture('x').value==6
 
 
@@ -149,7 +153,7 @@ def test_native_cli_dialect_selection(tmp_path, cli_executable):
     scan=subprocess.run([cli_executable('mamlscan'),str(image),'E8 rel32(x):follow CC','--capture','x'],capture_output=True,text=True)
     assert scan.returncode==0,scan.stderr+scan.stdout
     assert '6' in scan.stdout
-    pipe=subprocess.run([cli_executable('mamlpipe'),str(image),'--ranges',str(ranges),'bytes("E8 rel32(x)") -> capture("x") -> unique'],capture_output=True,text=True)
+    pipe=subprocess.run([cli_executable('mamlpipe'),str(image),'--ranges',str(ranges),'bytes("E8 rel32(x)") -> capture("x")'],capture_output=True,text=True)
     assert pipe.returncode==0,pipe.stderr+pipe.stdout
     assert 'ResolvedRelativeTarget' in pipe.stdout and '6' in pipe.stdout
 
@@ -169,7 +173,7 @@ def test_xrefs_on_code_target_includes_address_taken_refs():
     image = v1.Image(data, code=[(0, len(data))],
                      functions=[Function(0, [(0, 4)]),
                                 Function(0x10, [(0x10, len(data))])])
-    callers = v1.Pipeline('bytes("48 31 C0 C3") -> func -> callers').run(image)
-    xrefs = v1.Pipeline('bytes("48 31 C0 C3") -> func -> xrefs').run(image)
+    callers = v1.Pipeline('bytes("48 31 C0 C3") -> func -> callers -> all').run(image)
+    xrefs = v1.Pipeline('bytes("48 31 C0 C3") -> func -> xrefs -> all').run(image)
     assert [v.value for v in callers.values] == [0x10]
     assert [v.value for v in xrefs.values] == [0x10, 0x15]

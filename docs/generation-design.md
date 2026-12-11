@@ -1,5 +1,7 @@
 # Future design: constrained generation and analysis adapters
 
+> Note: the `unique` and `insn` pipeline stages mentioned below were removed; a pipeline now yields exactly one value (see the README). This document is a historical design record.
+
 Status: proposed design, not implemented API. This document combines the planned
 generation strategies with the analysis and wildcard-policy contracts needed to
 support them. It does not change the MAML v1 language contract. MUST, SHOULD, and
@@ -206,7 +208,7 @@ Start with a bounded catalogue of templates such as:
 
 ```text
 str("anchor") -> xrefs -> func:loose
-    -> find("E8 rel32(target)") -> capture("target") -> unique
+    -> find("E8 rel32(target)")
 ```
 
 Construct pipelines through the builder and compile with the existing frontend.
@@ -216,8 +218,8 @@ whitespace. Builders do not independently execute or reinterpret stages.
 Template applicability MUST check metadata capabilities. `func:strict` asserts
 that every input is already a known entry; it MUST NOT be used as a substitute
 for mapping reference sites to enclosing functions. `find` produces match records,
-`capture` projects present declared captures, and `unique` applies to the current
-type and set. Synthesis MUST retain those semantics.
+`capture` projects present declared captures, and the implicit result applies to the
+final pattern or projection. Synthesis MUST retain those semantics.
 
 ## Configuration and candidate envelope
 

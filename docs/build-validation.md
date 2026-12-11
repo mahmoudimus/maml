@@ -84,7 +84,7 @@ occurrences, case sensitivity, explicit/default exact mode, builder parity,
 invalid modes, rejection of empty contains needles, preserved exact empty needles,
 keyword-only Python match_mode, typed C++ StringMatch, unchanged indexing requirements, and a
 substring-to-xref pipeline. A `mamlpipe` smoke check returned the enclosing
-start at offset zero for `str("ClearScripts", match="contains") -> unique`.
+start at offset zero for `str("ClearScripts", match="contains")`.
 The existing JSONL vectors do not cover pipeline operations; those are tested
 through the C++ and Python suites. No installed-wheel or sanitizer rerun was
 performed for this change.
@@ -191,7 +191,7 @@ core profiles need none.
 | macOS ARM64 Python suite | 342 passed, no skips |
 | Installed wheel built from the source distribution | 342 passed, no skips; 81 conformance vectors passed |
 | AddressSanitizer and UndefinedBehaviorSanitizer | Full 137-case native suite passed |
-| Core-only installed Python wheel | Decoder absent, byte/pointer pipelines work, `insn` rejects with `UnsupportedFeature` |
+| Core-only installed Python wheel | Decoder absent, byte/pointer pipelines work, instruction tokens reject with `UnsupportedFeature` |
 | Installed CMake core and decoder consumers | Configure, link and execute on macOS ARM64 and Linux ARM64 |
 | Isolated Linux ARM64 / GCC 14.2 / CPython 3.13 | C++ suite, 342 Python tests, 81 vectors, installed-package verifier passed |
 | Distribution dependency inspection | One extension, original license notices, no external decoder dylib |

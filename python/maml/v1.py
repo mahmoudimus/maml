@@ -40,8 +40,7 @@ def _native(call, *args, **kwargs):
             raise SchemaError(code, message, position) from exc
         if code == 'Cardinality':
             raise CardinalityError(message) from exc
-        if code in {'MissingMetadata', 'ResourceLimit', 'NotFunctionEntry', 'InvalidAddress',
-                    'InvalidInstructionBoundary', 'InvalidInstructionMetadata'}:
+        if code in {'MissingMetadata', 'ResourceLimit', 'NotFunctionEntry', 'InvalidAddress'}:
             raise ExecutionError(code, message, position) from exc
         raise CompileError(code, message, position) from exc
 
@@ -52,13 +51,42 @@ def _u64(value):
     return value
 
 
-@dataclass(frozen=True, order=True)
+@dataclass(frozen=True)
 class CaptureValue:
+    """A typed capture. ``site`` is the instruction address a displacement was
+    decoded from (``disp(name)`` in an instruction token); ``None`` otherwise."""
     value: int
     kind: str
     space: str
+    site: object = None
+
+    def _key(self):
+        # None sorts before every integer site, so ordering never compares None to int.
+        return (self.value, self.kind, self.space, self.site is not None, self.site or 0)
+
+    def __lt__(self, other):
+        if not isinstance(other, CaptureValue):
+            return NotImplemented
+        return self._key() < other._key()
+
+    def __le__(self, other):
+        if not isinstance(other, CaptureValue):
+            return NotImplemented
+        return self._key() <= other._key()
+
+    def __gt__(self, other):
+        if not isinstance(other, CaptureValue):
+            return NotImplemented
+        return self._key() > other._key()
+
+    def __ge__(self, other):
+        if not isinstance(other, CaptureValue):
+            return NotImplemented
+        return self._key() >= other._key()
 
     def __post_init__(self):
+        if self.site is not None:
+            _u64(self.site)
         if self.kind == 'DisplacementValue':
             if (not isinstance(self.value, int) or isinstance(self.value, bool)
                     or not -(1 << 63) <= self.value < (1 << 63) or self.space != 'scalar'):
@@ -149,14 +177,14 @@ class Pattern:
 
     def match_at(self, image, start_offset=0):
         raw = _native(self._native.scan, image.data, image.base, image.pointer_map,
-                      start=_u64(start_offset))
+                      start=_u64(start_offset), instructions=image.instructions)
         hits = _matches(raw, self.schema)
         return hits[0] if hits else None
 
     def find_all(self, image, *, limit=0, exhaustive=False):
         _u64(limit)
         raw = _native(self._native.scan, image.data, image.base, image.pointer_map,
-                      limit=limit, exhaustive=exhaustive)
+                      limit=limit, exhaustive=exhaustive, instructions=image.instructions)
         return _matches(raw, self.schema)
 
     def find(self, image):
@@ -255,13 +283,6 @@ class PipelineBuilder:
     def capture(self, name):
         return self._append('capture(' + _quote_pipeline_argument(name) + ')')
 
-    def insn(self, spec, *, within=None, decode='metadata'):
-        if decode not in {'metadata', 'linear'}:
-            raise ValueError('decode must be metadata or linear')
-        window = '' if within is None else f', within={_u64(within)}'
-        mode = '' if decode == 'metadata' else ', decode="linear"'
-        return self._append('insn(' + _quote_pipeline_argument(spec) + window + mode + ')')
-
     def xrefs(self):
         return self._append('xrefs')
 
@@ -273,8 +294,8 @@ class PipelineBuilder:
             raise TypeError('strict must be True, False, or None')
         return self._append('func' if strict is None else 'func:strict' if strict else 'func:loose')
 
-    def unique(self):
-        return self._append('unique')
+    def all(self):
+        return self._append('all')
 
     def nth(self, index):
         return self._append(f'nth({_u64(index)})')

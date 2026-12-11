@@ -1,5 +1,7 @@
 # Proposal: references to code addresses
 
+> Note: the `unique` and `insn` pipeline stages mentioned below were removed; a pipeline now yields exactly one value (see the README). This document is a historical design record.
+
 Status: proposed contract. This document does not establish implementation or
 release status. The published behavior at `6503b61` finds direct calls for code
 targets and indexed RIP-relative LEAs for rodata targets.
@@ -42,7 +44,6 @@ Locate the implementation using its usage string:
 str("Usage: C_WeeklyRewards.ClaimReward", match="contains")
     -> xrefs
     -> func
-    -> unique
 ```
 
 `contains` returns the enclosing indexed string's start, so it can match
@@ -58,7 +59,6 @@ To locate references to that implementation, append:
 str("Usage: C_WeeklyRewards.ClaimReward", match="contains")
     -> xrefs
     -> func
-    -> unique
     -> xrefs
 ```
 
@@ -78,8 +78,8 @@ analysis-adapter action after validation, not a new MAML mutation stage.
 ## Compatibility and implementation
 
 This is a behavioral expansion with unchanged grammar and builder signatures.
-Existing `xrefs` pipelines may produce additional results, causing `unique` to
-fail or changing which address `nth(0)` selects. Consumers that specifically
+Existing `xrefs` pipelines may produce additional results, causing the single-result check
+(`Cardinality`) to fail or changing which address `nth(0)` selects. Consumers that specifically
 need direct calls should use `callers`.
 
 The executor should gather direct calls for code targets and include those same
@@ -106,7 +106,7 @@ both builders, and the pipeline CLI.
 6. The usage-string example reaches the native entry, then the address-taking
    registration site, including when the string reference is in a separated
    function span. Intervening functions remain distinct.
-7. Adding an address-taking reference can make `xrefs -> unique` fail, while
-   `callers -> unique` still succeeds when there is exactly one direct call.
+7. Adding an address-taking reference can make a one-result `xrefs` pipeline fail, while
+   the same pipeline over `callers` still succeeds when there is exactly one direct call.
 8. Native pipeline execution, Python execution, textual/builder equivalents,
    and CLI integration agree on returned addresses and cardinality.

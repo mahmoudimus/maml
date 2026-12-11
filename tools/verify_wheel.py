@@ -74,15 +74,15 @@ def main(argv=None) -> int:
     print(f"  scan:         hit at offset {hit.offset}")
 
     semantic = maml.Image(bytes.fromhex("E8 01 00 00 00 90 CC"))
-    result = maml.Pipeline('bytes("E8 rel32(x):follow CC") -> capture("x") -> unique').run(semantic)
+    result = maml.Pipeline('bytes("E8 rel32(x):follow CC") -> capture("x")').run(semantic)
     if result.values != (maml.CaptureValue(6, "ResolvedRelativeTarget", "image"),):
         return fail("semantic pipeline did not resolve its named capture")
     print("  pipeline:     named capture and pipeline passed")
 
     split = maml.Image(bytes.fromhex("AA 90 90 BB"),
                        functions=[maml.Function(0, [(0, 1), (3, 4)])])
-    found = maml.Pipeline('bytes("BB") -> func -> find("AA") -> unique').run(split)
-    if found.matches[0].offset != 0:
+    found = maml.Pipeline('bytes("BB") -> func -> find("AA")').run(split)
+    if [v.value for v in found.values] != [0]:
         return fail("split-function ownership did not survive the installed binding")
     print("  functions:    noncontiguous coverage passed")
 
@@ -94,7 +94,7 @@ def main(argv=None) -> int:
         pointer_map={0x140000010:0x140000010, 0x140000060:0x140000060},
         rodata=[(16,32)], data_ranges=[(48,64)],
         functions=[maml.Function(96, [(96,112)])])
-    resolved = maml.Pipeline('str("PitchUpStart") -> ptrrefs -> unique -> offset(8) -> read_ptr -> func:strict -> unique').run(table)
+    resolved = maml.Pipeline('str("PitchUpStart") -> ptrrefs -> offset(8) -> read_ptr -> func:strict').run(table)
     if [v.value for v in resolved.values] != [0x140000060]:
         return fail("pointer-table traversal failed through installed bindings")
     if resolved.trace[1].pointer_stats['mapped'] != 2:
@@ -105,12 +105,12 @@ def main(argv=None) -> int:
     enabled = args.expect_insn == 'enabled'
     if v1.instruction_decoder_available() != enabled:
         return fail("instruction decoder capability does not match the requested wheel profile")
-    query = 'bytes("C3") -> insn("read size=4 disp(field)") -> capture("field") -> unique'
+    query = 'bytes("C3") -> func -> find("<mov gpr32, [rcx+disp(field)]>")'
     if enabled:
         fields = maml.Image(bytes.fromhex('8B 41 F8 C3'),
             functions=[maml.Function(0, [(0, 4)])], instructions=[(0, 3), (3, 4)])
         result = maml.Pipeline(query).run(fields)
-        if result.values != (maml.CaptureValue(-8, 'DisplacementValue', 'scalar'),):
+        if result.values != (maml.CaptureValue(-8, 'DisplacementValue', 'scalar', 0),):
             return fail("instruction decoding or signed capture failed in installed bindings")
     else:
         try:
@@ -119,7 +119,7 @@ def main(argv=None) -> int:
             if exc.code != 'UnsupportedFeature':
                 return fail("core wheel did not reject unavailable decoding explicitly")
         else:
-            return fail("core wheel unexpectedly accepts the instruction stage")
+            return fail("core wheel unexpectedly accepts instruction tokens")
     print(f"  instructions: {args.expect_insn}")
     print("wheel OK")
     return 0

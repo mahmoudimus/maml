@@ -5,6 +5,7 @@ from libcpp cimport bool as cbool
 from libcpp.string cimport string
 from libcpp.vector cimport vector
 from libcpp.map cimport map
+from libcpp.optional cimport optional
 
 cdef extern from *:
     """
@@ -21,8 +22,8 @@ cdef extern from *:
         catch (...) { PyErr_SetString(PyExc_RuntimeError, "Unknown native error"); }
     }
     static maml::v1::Image maml_v1_image(const uint8_t* bytes, size_t size, uint64_t base,
-            const std::map<uint64_t,uint64_t>& mapper) {
-        return {std::span<const uint8_t>(bytes,size),base,mapper};
+            const std::map<uint64_t,uint64_t>& mapper, const std::map<uint64_t,uint64_t>* instructions = nullptr) {
+        return {std::span<const uint8_t>(bytes,size),base,mapper,instructions};
     }
     static std::vector<maml::v1::Match> maml_v1_match_at(const maml::v1::Pattern& pattern,
             const maml::v1::Image& image, uint64_t start) {
@@ -38,6 +39,7 @@ cdef extern from *:
     """
     void maml_v1_error()
     CImage maml_v1_image(const uint8_t*, size_t, uint64_t, const map[uint64_t,uint64_t]&) except +maml_v1_error nogil
+    CImage maml_v1_image(const uint8_t*, size_t, uint64_t, const map[uint64_t,uint64_t]&, const map[uint64_t,uint64_t]*) except +maml_v1_error nogil
     vector[CMatch] maml_v1_match_at(const CPattern&, const CImage&, uint64_t) except +maml_v1_error nogil
     CResult maml_v1_pipeline_run(const CPipeline&, const CImage&, const vector[CRange]&, const vector[CRange]&, const vector[GenFunction_t]&, const vector[CRange]&, const vector[CRange]&) except +maml_v1_error nogil
 
@@ -46,6 +48,7 @@ cdef extern from "maml/v1_pipeline.hpp" namespace "maml::v1" nogil:
         uint64_t value
         string kind
         string space
+        optional[uint64_t] site
         cbool is_signed()
         int64_t as_signed() except +maml_v1_error
     cdef cppclass CCapture "maml::v1::NamedCapture":
@@ -94,9 +97,10 @@ cdef extern from "maml/generate.hpp" namespace "maml::generate" nogil:
         uint64_t end
 
 cdef object value(const CValue& v):
+    site = v.site.value() if v.site.has_value() else None
     if v.is_signed():
-        return (v.as_signed(), v.kind.decode(), v.space.decode())
-    return (v.value, v.kind.decode(), v.space.decode())
+        return (v.as_signed(), v.kind.decode(), v.space.decode(), site)
+    return (v.value, v.kind.decode(), v.space.decode(), site)
 
 cdef list matches(const vector[CMatch]& items):
     return [(items[i].offset, {items[i].captures[j].name.decode():value(items[i].captures[j].data)
@@ -120,10 +124,19 @@ cdef class NativePattern:
     @property
     def schema(self):
         return tuple(s.decode() for s in self.ptr.schema())
-    def scan(self, bytes data, uint64_t base, mapping, start=None, size_t limit=0, cbool exhaustive=False):
+    def scan(self, bytes data, uint64_t base, mapping, start=None, size_t limit=0, cbool exhaustive=False, instructions=None):
         cdef map[uint64_t,uint64_t] mapper=mapping
+        cdef map[uint64_t,uint64_t] bounds
         cdef const uint8_t* buf=data
-        cdef CImage image=maml_v1_image(buf,len(data),base,mapper)
+        if instructions:
+            # The same checks Pipeline.run applies to instruction ranges.
+            for begin,end in instructions:
+                if begin >= end or end > len(data):
+                    raise ValueError('InvalidArgument', 'Invalid instruction range', 0)
+                if bounds.count(begin) and bounds[begin] != end:
+                    raise ValueError('InvalidArgument', 'Conflicting instruction lengths', 0)
+                bounds[begin]=end
+        cdef CImage image=maml_v1_image(buf,len(data),base,mapper,&bounds if instructions else NULL)
         cdef vector[CMatch] result
         cdef uint64_t at=0 if start is None else start
         if start is None:

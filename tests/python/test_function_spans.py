@@ -16,10 +16,10 @@ def split_image():
 
 def test_func_and_find_resolve_entry_and_all_spans_without_gap():
     image = split_image()
-    assert [v.value for v in v1.Pipeline('bytes("AB CD") -> func').run(image).values] == [0x1008,0x1020]
-    result = v1.Pipeline('bytes("AA BB") -> find("AB CD")').run(image)
+    assert [v.value for v in v1.Pipeline('bytes("AB CD") -> func -> all').run(image).values] == [0x1008,0x1020]
+    result = v1.Pipeline('bytes("AA BB") -> find("AB CD") -> all').run(image)
     assert [m.offset for m in result.matches] == [72]
-    result = v1.Pipeline('bytes("AB CD") -> nth(1) -> find("AA BB")').run(image)
+    result = v1.Pipeline('bytes("AB CD") -> nth(1) -> find("AA BB") -> all').run(image)
     assert [m.offset for m in result.matches] == [8]
     with pytest.raises(v1.ExecutionError):
         v1.Pipeline('bytes("AB CD") -> nth(1) -> func:strict').run(image)
@@ -114,8 +114,8 @@ def test_from_pe_populates_full_metadata_and_preserves_flatten_tuple(tmp_path):
     assert image.functions[0].spans == ((0x1008,0x1010),(0x1030,0x1040))
     assert not hasattr(image, "funcs")
     assert _core.Image.from_pe(path).functions == list(image.functions)
-    assert v1.Pipeline('bytes("AB CD") -> func -> unique').run(image).values[0].value == 0x1008
-    assert v1.Pipeline('bytes("AA BB") -> find("AB CD") -> unique').run(image).matches[0].offset == 0x1030
+    assert v1.Pipeline('bytes("AB CD") -> func').run(image).values[0].value == 0x1008
+    assert v1.Pipeline('bytes("AA BB") -> find("AB CD") -> all').run(image).matches[0].offset == 0x1030
 
     import runpy
     from pathlib import Path
@@ -129,7 +129,7 @@ def test_from_pe_populates_full_metadata_and_preserves_flatten_tuple(tmp_path):
 def test_spans_before_entry_are_owned_without_new_entry():
     image=v1.Image(bytes.fromhex('AA 90 90 BB'), functions=[maml.Function(3,[(0,1),(3,4)])])
     assert v1.Pipeline('bytes("AA") -> func').run(image).values[0].value == 3
-    assert v1.Pipeline('bytes("BB") -> find("AA")').run(image).matches[0].offset == 0
+    assert v1.Pipeline('bytes("BB") -> find("AA")').run(image).values[0].value == 0
     with pytest.raises(v1.ExecutionError):
         v1.Pipeline('bytes("AA") -> func:strict').run(image)
 
@@ -164,7 +164,7 @@ def test_middle_signature_resolves_outermost_entry_after_more_than_eight_hops(co
     functions=functions_from_pdata(raw,[Range(0x100,0x400)],data)
     assert len(functions)==1 and functions[0].entry==0x100
     image=v1.Image(data,base=0x140000000,functions=functions)
-    result=v1.Pipeline('bytes("DE AD BE EF") -> func -> unique').run(image)
+    result=v1.Pipeline('bytes("DE AD BE EF") -> func').run(image)
     assert result.values[0].value==0x140000100
     assert result.values[0].value != image.base + records[-1][0]
 
@@ -212,5 +212,5 @@ def test_cli_rejects_range_only_function_manifest(tmp_path, cli_executable):
     assert 'unrecognised line' in result.stderr
     manifest.write_text('size 2\nfunction 0 0 2\n')
     result = subprocess.run([str(cli), str(image), '--ranges', str(manifest),
-                             'bytes("BB") -> func -> unique'], capture_output=True, text=True)
+                             'bytes("BB") -> func'], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr

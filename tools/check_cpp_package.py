@@ -37,13 +37,12 @@ int main() {
     maml::v1::Image image{bytes};
     if(maml::v1::Pattern("8B 41 ??").find_all(image).size()!=1) return 1;
 #if MAML_ENABLE_INSN
-    std::array<maml::generate::Function,1> functions{{{0,{{0,4}}}}};
     std::array<maml::generate::Range,2> instructions{{{0,3},{3,4}}};
-    auto result=maml::v1::Pipeline("bytes(\\"C3\\") -> insn(\\"read disp(d)\\") -> capture(\\"d\\") -> unique")
-        .run(image,{},{},functions,instructions);
-    return result.values.at(0).as_signed()==-8 ? 0 : 2;
+    auto result=maml::v1::Pipeline("bytes(\\"<mov gpr32, [gpr64+disp(d)]>\\")")
+        .run(image,{},{},{},instructions);
+    return result.values.at(0).as_signed()==-8 && result.values.at(0).site==0 ? 0 : 2;
 #else
-    try { maml::v1::Pipeline p("bytes(\\"C3\\") -> insn(\\"read disp(d)\\")"); }
+    try { maml::v1::Pipeline p("bytes(\\"<nop>\\")"); }
     catch(const maml::v1::Error& e) { return e.code=="UnsupportedFeature" ? 0 : 3; }
     return 4;
 #endif

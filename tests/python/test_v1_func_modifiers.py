@@ -21,9 +21,9 @@ def test_strict_rejects_interior_even_when_entry_is_present(pattern):
 
 def test_strict_accepts_entries_and_projected_addresses_with_base():
     image=v1.Image(bytes.fromhex('AA 90 AA 90'),base=0x1000,functions=[Function(0, [(0, 2)]), Function(2, [(2, 4)])])
-    result=v1.Pipeline('bytes("@(entry) AA") -> capture("entry") -> func:strict').run(image)
+    result=v1.Pipeline('bytes("@(entry) AA") -> capture("entry") -> func:strict -> all').run(image)
     assert [v.value for v in result.values]==[0x1000,0x1002]
-    assert result.trace[-1].stage=='func:strict'
+    assert [t.stage for t in result.trace][-2:]==['func:strict','all']
 
 
 def test_strict_rejects_uncovered_addresses_but_loose_drops_them():
@@ -40,7 +40,7 @@ def test_empty_input_and_missing_metadata_are_distinct():
         pipeline.run(v1.Image(b'\x90'))
 
 
-@pytest.mark.parametrize('stage',['func:typo','func:strict0','func:strict:loose','func:loose:loose','unique:strict','find("AA"):loose','func:','func: strict','func :strict'])
+@pytest.mark.parametrize('stage',['func:typo','func:strict0','func:strict:loose','func:loose:loose','all:strict','find("AA"):loose','func:','func: strict','func :strict'])
 def test_invalid_modifiers_are_compile_errors(stage):
     with pytest.raises(v1.CompileError) as error:
         v1.Pipeline('bytes("AA") -> '+stage)

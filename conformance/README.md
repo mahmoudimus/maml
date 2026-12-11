@@ -6,7 +6,7 @@ on a particular matcher, language, object layout, exception class, or build
 system. Rust, C++, Python, JavaScript, and other implementations can consume the
 same file or expose the adapter protocol below.
 
-**Status:** all 81 supplied vectors pass against the decoder-enabled C++ semantic frontend
+**Status:** all 113 supplied vectors pass against the decoder-enabled C++ semantic frontend
 through its Cython bindings and the `maml.v1_adapter` JSONL adapter. This checks
 the listed contracts, not complete language coverage or performance. The
 unversioned parser remains a separate dialect.
@@ -127,7 +127,7 @@ binary format loader, disassembler, string index, or function-boundary provider.
 | `{status: "compile_error", code: "InvalidReferencePolicy"}` | Unsupported reference policy/parameter combination |
 | `{status: "compile_error", code: "InvalidArgument"}` | Argument outside its specified range |
 | `{status: "schema_error", code: "UnknownCapture"}` | Name not declared in the input schema |
-| `{status: "cardinality_error"}` | `unique` received zero or multiple elements |
+| `{status: "cardinality_error"}` | A `pipeline` produced two or more results, or `project` / `unique_matches` received zero or multiple elements |
 
 Byte mismatch, truncated operands, arithmetic overflow/underflow, and failed
 following are matching-path failures, not compiler or tool errors. If another
@@ -139,7 +139,8 @@ The vectors cover literals, wildcard width, nibble masks, gaps, alternation,
 relative signs and bases, sequential versus target continuation, explicit
 adjustment, ordered checked arithmetic, full-width pointers, mapping, schema
 union, duplicate declarations, transactional captures, projection, lookup, and
-uniqueness.
+uniqueness, implicit pipeline results, `all`, quantifiers with indexed captures, and
+instruction tokens.
 
 They do not establish complete grammar coverage, performance, resource limits,
 scan enumeration, or whole-pipeline source/transform behavior. Shared-IR use is
@@ -172,19 +173,39 @@ offsets, out-of-image offsets, and unmapped dereferences. Existing matcher and
 projection vectors are unchanged. Trace counters are tested through native,
 Python, and CLI regression tests rather than the JSONL result protocol.
 
-## Instruction operand extension
+## Pipeline result semantics
+
+Every `pipeline` request yields exactly one value; there is no `unique` stage.
+The result is the deduplicated value set:
+
+- Empty: `{status: "ok", values: []}`. A miss is not an error.
+- Two or more: `{status: "cardinality_error"}`.
+- If the last stage is `bytes`, `find`, `before` or `after`, the result is the
+  pattern's only capture, or each match's start address (`CursorAddress`, space
+  `image`, base included) when it declares none. Several captures are
+  `{status: "compile_error", code: "InvalidSyntax"}`.
+- `all` as the final stage returns the previous stage's `matches` or `values`
+  without the cardinality check; `all` before another stage is `InvalidSyntax`.
+
+The record-only `project` and `unique_matches` operations keep their `unique`
+flag and cardinality behaviour; they are adapter operations, not pipeline
+stages. Quantified captures are indexed per iteration (`fn[0]`, `fn[1]`, ...),
+and the base name is not a capture.
+
+## Instruction token extension
 
 Pipeline images may additionally provide `instructions`, a list of half-open
-image-offset ranges. Omitting it preserves existing byte-stage behavior. The
-`insn` stage defaults to metadata decoding: only supplied starts are decoded;
-length mismatches, overlaps, and starts inside another instruction are errors.
-Explicit `decode="linear"` needs no boundary list and stops on decode failure.
+image-offset ranges. Omitting it lets an instruction token decode at any cursor.
+When present, a token matches only at a listed instruction start and only if the
+recorded length equals the decoded length. There is no `insn` stage, no linear
+decode mode and no instruction-metadata error codes.
 
-The instruction spec and its field-oriented defaults are defined in the README.
-`disp(name)` is a signed int64 scalar of kind `DisplacementValue`, serialized as
-canonical signed hex (`-0x8`, `0x0`, `0x20`); other values retain unsigned hex.
-`disp_addr(name)` captures encoded-byte image addresses. Sixteen instruction
-vectors cover signed/zero displacements, stack/index policies, conditional
-writes, compressed AVX-512 displacements, boundary trust, and strict grammar.
-These vectors require the optional instruction-decoder capability. Core-only
-builds must report `UnsupportedFeature` when compiling an `insn` stage.
+Tokens (`<mov gpr32, [rcx+0x20]>`, `<mov>`, `<*>`, `<call rel(t)>`) are defined
+in the README. The vectors use literal displacements and start-address or `rel`
+results. The response encoding has no `site` field, so the `disp(name)`
+capture, a `DisplacementValue` with a `site`, is covered by the C++ and Python
+tests instead. Twenty-six instruction vectors cover operand count and mnemonic-only
+tokens, register classes and variables, index/displacement omission rules,
+immediate width, `fs`/`gs` segments, relative targets, quantified tokens and
+boundary trust. They require the optional instruction-decoder capability.
+Core-only builds must report `UnsupportedFeature` when compiling a token.
