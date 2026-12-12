@@ -59,6 +59,47 @@ TEST_CASE("memory section scans share skip counts and respect span boundaries", 
     CHECK_FALSE(scan(data, maml::v1::Pattern("@(here)"), Direction::Forward, bytes.size()));
 }
 
+TEST_CASE("memory scans run quantifiers over live addresses", "[memory]") {
+    using namespace maml::memory;
+    const std::array<std::uint8_t, 7> bytes{ 0xCC, 0xAA, 0xAA, 0xAA, 0xBB, 0xCC, 0xCC };
+    const auto hit = scan(bytes, maml::v1::Pattern("AA{2..3} @(end) BB"));
+    REQUIRE(hit);
+    CHECK(hit->address == bytes.data() + 1);
+    CHECK(hit->match.capture("end")->value == reinterpret_cast<std::uintptr_t>(bytes.data() + 4));
+}
+
+#if MAML_ENABLE_INSN
+TEST_CASE("memory scans match instruction tokens and pin displacement width", "[memory][token]") {
+    using namespace maml::memory;
+    // movsd [rcx+0x20c],xmm0: one byte in, the tail decodes as movups [rcx+0x20c],xmm0 (disp32).
+    // Then movups [rcx+0x28],xmm0 (disp8).
+    const std::array<std::uint8_t, 12> bytes{
+        0xF2, 0x0F, 0x11, 0x81, 0x0C, 0x02, 0x00, 0x00,
+        0x0F, 0x11, 0x41, 0x28
+    };
+    const maml::v1::Pattern any("<movups xmmword [rcx+disp(f)], xmm0>");
+    const maml::v1::Pattern pinned("<movups xmmword [rcx+disp8(f)], xmm0>");
+    const auto loose = scan(bytes, any);
+    REQUIRE(loose);
+    CHECK(loose->address == bytes.data() + 1); // inside the movsd
+    const auto hit = scan(bytes, pinned);
+    REQUIRE(hit);
+    CHECK(hit->address == bytes.data() + 8);
+    CHECK(hit->match.capture("f")->value == 0x28);
+    CHECK(hit->match.capture("f")->site == reinterpret_cast<std::uintptr_t>(bytes.data() + 8));
+
+    // With instruction boundaries the token cannot start inside the movsd.
+    const std::map<std::uint64_t, std::uint64_t> starts{ { 0, 8 }, { 8, 12 } };
+    const auto bounded = scan(bytes, any, Direction::Forward, 0, &starts);
+    REQUIRE(bounded);
+    CHECK(bounded->address == bytes.data() + 8);
+    const std::array sections{ Section{ ".text", std::span{ bytes }, true, false, &starts } };
+    const auto in_section = scan_executable(sections, any);
+    REQUIRE(in_section);
+    CHECK(in_section->address == bytes.data() + 8);
+}
+#endif
+
 #if defined(_WIN32)
 TEST_CASE("the Windows module backend describes the current executable", "[memory][module]") {
     const auto module = maml::module::current_executable();

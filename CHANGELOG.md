@@ -41,6 +41,9 @@ All notable user-visible changes to this project are documented here. The format
   otherwise none. It takes part in ordering and equality.
 - Conformance vectors for implicit results, `all`, cardinality, quantifiers and
   instruction tokens (115 vectors).
+- **`maml::memory` instruction boundaries.** `memory::scan` takes an optional
+  boundary map and `memory::Section` an optional `instructions` pointer, so an
+  in-process token scan can be limited to known instruction starts.
 
 ### Changed
 
