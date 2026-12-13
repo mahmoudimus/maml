@@ -526,6 +526,36 @@ start's length (`InvalidArgument` otherwise). Neither mode proves
 object-field identity or data flow; use semantic anchors and independent-build
 verification for that purpose.
 
+Rendering a token. `instruction_token` reads the instruction at an offset and
+writes the token that matches it, so a locator starts from the instruction
+rather than from memory. A `capture` name goes on the memory displacement, as
+`disp8(name)` or `disp32(name)` for the width the instruction encodes (plain
+`disp(name)` when it encodes none), or on a RIP-relative or branch target as
+`rel(name)`. Access size, segment, base, index and scale are spelled as decoded;
+RIP-relative operands are always `rel`. Options widen what is safe to widen:
+`generalize_registers` writes register classes and `nonstack` for a 64-bit
+memory base other than `rsp`/`rbp`, `any_immediate` writes `imm`, and
+`any_displacement` writes other displacements as `disp8`/`disp32`. The token is
+matched against the instruction it came from before it is returned; one it
+cannot express raises `UnsupportedFeature`.
+
+```python
+token = v1.instruction_token(image, 0x14DED3D, capture="field")
+token.text    # '<xor r10d, dword [rax+disp32(field)]>'
+token.length  # 7
+```
+
+```cpp
+#include <maml/v1_token.hpp>
+maml::v1::TokenOptions options;
+options.capture = "field";
+auto token = maml::v1::instruction_token(image, 0x14DED3D, options);
+```
+
+From the shell, `python -m maml.v1_token IMAGE RVA --capture field --count 3`
+prints the tokens for three consecutive instructions of a PE image (`--flat`
+for an RVA-indexed file), with the capture on the first.
+
 ### Multiline pipelines and declarative builders
 
 The pipeline separator `->` is exactly two ASCII characters: hyphen-minus (`-`)

@@ -6,7 +6,7 @@ All pattern/pipeline parsing and binary execution run in the C++ frontend.
 from ._containers import Function, validate_functions
 from dataclasses import dataclass
 from types import MappingProxyType
-from maml._core import NativePattern, NativePipeline, instruction_decoder_available
+from maml._core import NativePattern, NativePipeline, instruction_decoder_available, native_instruction_token
 
 DIALECT = "maml-v1"
 
@@ -225,6 +225,31 @@ class Pipeline:
         return PipelineResult('matches' if is_matches else 'values',schema,
                               tuple(_matches(raw,schema)),tuple(CaptureValue(*v) for v in values),
                               tuple(StageResult(*t) for t in trace))
+
+@dataclass(frozen=True)
+class InstructionToken:
+    """An instruction token rendered from the instruction it matches."""
+    text: str
+    length: int
+
+
+def instruction_token(image, offset, *, capture=None, generalize_registers=False,
+                      any_immediate=False, any_displacement=False):
+    """Render the instruction at ``offset`` as a token that matches it.
+
+    ``capture`` names the memory displacement, pinned to its encoded width
+    (``disp8(name)`` / ``disp32(name)``), or the RIP-relative or branch target
+    (``rel(name)``). ``generalize_registers`` writes register classes and
+    ``nonstack`` for a 64-bit memory base other than rsp/rbp;
+    ``any_immediate`` writes ``imm``; ``any_displacement`` writes other
+    displacements as ``disp8`` / ``disp32``. The token is checked against
+    the instruction before it is returned.
+    """
+    text, length = _native(native_instruction_token, image.data, image.base, _u64(offset),
+                           capture or '', bool(generalize_registers), bool(any_immediate),
+                           bool(any_displacement))
+    return InstructionToken(text, length)
+
 
 # Keep generation under the same explicit dialect entry point.
 from . import v1_generate as generate

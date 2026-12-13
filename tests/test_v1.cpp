@@ -2,6 +2,7 @@
 #include <catch.hpp>
 #include <maml/v1_generate.hpp>
 #include <maml/v1_pipeline.hpp>
+#include <maml/v1_token.hpp>
 #include <random>
 #include <string>
 
@@ -909,5 +910,70 @@ TEST_CASE("v1 disp8 and disp32 pin the encoded displacement width", "[v1][token]
     // EVEX compressed disp8: one encoded byte, scaled value
     REQUIRE(matches_at_zero("<vmovups *, *, [rcx+disp8]>", "62 F1 7C 48 10 41 7F"));
     REQUIRE_FALSE(matches_at_zero("<vmovups *, *, [rcx+disp32]>", "62 F1 7C 48 10 41 7F"));
+}
+namespace {
+    std::string render(std::string_view hex, maml::v1::TokenOptions options = {}) {
+        const auto bytes = hex_bytes(hex);
+        return maml::v1::instruction_token(maml::v1::Image{ bytes }, 0, options).text;
+    }
+    std::string render_error(std::string_view hex, maml::v1::TokenOptions options = {}, uint64_t at = 0) {
+        const auto bytes = hex_bytes(hex);
+        try {
+            (void)maml::v1::instruction_token(maml::v1::Image{ bytes }, at, options);
+        } catch (const maml::v1::Error& e) {
+            return e.code;
+        }
+        return "";
+    }
+} // namespace
+TEST_CASE("v1 instruction_token renders a token that matches its instruction", "[v1][token]") {
+    using maml::v1::TokenOptions;
+    const TokenOptions field{ "f" };
+    // The capture is pinned to the width the instruction encodes.
+    CHECK(render("0F 11 41 28", field) == "<movups xmmword [rcx+disp8(f)], xmm0>");
+    CHECK(render("0F 11 81 0C 02 00 00", field) == "<movups xmmword [rcx+disp32(f)], xmm0>");
+    CHECK(render("8B 01", field) == "<mov eax, dword [rcx+disp(f)]>"); // no displacement byte
+    CHECK(render("8B 45 00") == "<mov eax, dword [rbp]>");
+    CHECK(render("8B 44 88 10") == "<mov eax, dword [rax+rcx*4+0x10]>");
+    CHECK(render("8B 04 8D 10 00 00 00") == "<mov eax, dword [rcx*4+0x10]>");
+    CHECK(render("03 04 05 16 06 07 16") == "<add eax, dword [rax*1+0x16070616]>"); // index, no base
+    CHECK(render("48 8B 45 F8") == "<mov rax, qword [rbp-0x8]>");
+    CHECK(render("48 8D 4C 24 20") == "<lea rcx, [rsp+0x20]>");
+    CHECK(render("65 48 8B 04 25 58 00 00 00") == "<mov rax, qword gs:[0x58]>");
+    // RIP-relative and branch targets never become literals.
+    CHECK(render("48 8B 05 10 00 00 00") == "<mov rax, qword [rip+rel]>");
+    CHECK(render("48 8B 05 10 00 00 00", TokenOptions{ "t" }) == "<mov rax, qword [rip+rel(t)]>");
+    CHECK(render("E8 00 00 00 00", TokenOptions{ "t" }) == "<call rel(t)>");
+    // Immediates are read at operand width.
+    CHECK(render("6A FF") == "<push -0x1>");
+    CHECK(render("83 E1 F8") == "<and ecx, -0x8>");
+    CHECK(render("B8 FF FF FF FF") == "<mov eax, -0x1>");  // signed, compared at 32 bits
+    CHECK(render("B8 00 00 00 80") == "<mov eax, -0x80000000>");
+    CHECK(render("B0 7F") == "<mov al, 0x7f>");
+    TokenOptions any;
+    any.any_immediate = true;
+    any.any_displacement = true;
+    CHECK(render("83 E1 F8", any) == "<and ecx, imm>");
+    CHECK(render("8B 81 10 00 00 00", any) == "<mov eax, dword [rcx+disp32]>");
+    TokenOptions general;
+    general.generalize_registers = true;
+    CHECK(render("48 8B 47 18", general) == "<mov gpr64, qword [nonstack+0x18]>");
+    CHECK(render("8B 44 24 10", general) == "<mov gpr32, dword [rsp+0x10]>");
+    CHECK(render("0F 11 41 28", general) == "<movups xmmword [nonstack+0x28], vec>");
+    // EVEX compresses the displacement into one byte; the width follows the encoding.
+    CHECK(render("62 F1 7C 48 10 41 01", field).find("[rcx+disp8(f)]") != std::string::npos);
+    CHECK(render("C3") == "<ret>");
+    CHECK(maml::v1::instruction_token(maml::v1::Image{ hex_bytes("0F 11 81 0C 02 00 00") }, 0).length == 7);
+}
+TEST_CASE("v1 instruction_token refuses what it cannot render", "[v1][token]") {
+    using maml::v1::TokenOptions;
+    CHECK(render_error("90", TokenOptions{ "f" }) == "InvalidArgument"); // nothing to capture
+    CHECK(render_error("8B 01", TokenOptions{ "1f" }) == "InvalidArgument");
+    CHECK(render_error("8B 01", {}, 2) == "InvalidAddress");
+    CHECK(render_error("0F") == "InvalidAddress");
+    // A relative target below address 0 cannot resolve, captured or not.
+    CHECK(render_error("E8 F0 FF FF FF") == "InvalidAddress");
+    CHECK(render_error("E8 F0 FF FF FF", TokenOptions{ "t" }) == "InvalidAddress");
+    CHECK(render_error("00 35 F0 FF FF FF") == "InvalidAddress"); // add [rip-0x10], dh
 }
 #endif

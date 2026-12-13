@@ -87,6 +87,18 @@ cdef extern from "maml/v1_pipeline.hpp" namespace "maml::v1" nogil:
 cdef extern from "maml/decode.hpp" namespace "maml::decode":
     const cbool available
 
+cdef extern from "maml/v1_token.hpp" namespace "maml::v1" nogil:
+    cdef cppclass CTokenOptions "maml::v1::TokenOptions":
+        CTokenOptions()
+        string capture
+        cbool generalize_registers
+        cbool any_immediate
+        cbool any_displacement
+    cdef cppclass CToken "maml::v1::Token":
+        string text
+        unsigned length
+    CToken c_instruction_token "maml::v1::instruction_token"(const CImage&, uint64_t, const CTokenOptions&) except +maml_v1_error
+
 def instruction_decoder_available():
     return bool(available)
 
@@ -169,3 +181,18 @@ cdef class NativePipeline:
                    "candidates": t.candidates, "mapped": t.mapped, "unmapped": t.unmapped,
                    "invalid": t.invalid, "output": t.out} if t.pointer_stats else None)
                  for t in result.trace])
+
+def native_instruction_token(bytes data, uint64_t base, uint64_t offset, str capture,
+                             cbool generalize_registers, cbool any_immediate, cbool any_displacement):
+    cdef map[uint64_t,uint64_t] mapper
+    cdef const uint8_t* buf=data
+    cdef CImage image=maml_v1_image(buf,len(data),base,mapper)
+    cdef CTokenOptions options
+    options.capture=capture.encode()
+    options.generalize_registers=generalize_registers
+    options.any_immediate=any_immediate
+    options.any_displacement=any_displacement
+    cdef CToken token
+    with nogil:
+        token=c_instruction_token(image,offset,options)
+    return (token.text.decode(), token.length)

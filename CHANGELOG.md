@@ -41,6 +41,13 @@ All notable user-visible changes to this project are documented here. The format
   otherwise none. It takes part in ordering and equality.
 - Conformance vectors for implicit results, `all`, cardinality, quantifiers and
   instruction tokens (115 vectors).
+- **`instruction_token`** (`<maml/v1_token.hpp>`, Python `v1.instruction_token`,
+  CLI `python -m maml.v1_token`) renders the instruction at an offset as a token
+  that matches it. A `capture` lands on the displacement pinned to its encoded
+  width (`disp8(name)` / `disp32(name)`) or on a RIP-relative or branch target
+  (`rel(name)`); options generalize registers (`nonstack` for a 64-bit memory
+  base other than `rsp`/`rbp`), immediates and other displacements. The token
+  is checked against its own instruction before it is returned.
 - **`maml::memory` instruction boundaries.** `memory::scan` takes an optional
   boundary map and `memory::Section` an optional `instructions` pointer, so an
   in-process token scan can be limited to known instruction starts.

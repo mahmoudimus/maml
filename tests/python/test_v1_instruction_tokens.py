@@ -222,3 +222,35 @@ def test_displacement_width_pins_the_encoding():
     assert pinned.match_at(movsd_tail, 1) is None
     assert pinned.match_at(disp8, 0).captures['f'].value == 0x28
     assert v1.Pattern('<movups xmmword [rcx+disp32(f)], xmm0>').match_at(movsd_tail, 1).captures['f'].value == 0x20C
+
+
+def test_instruction_token_renders_a_pinned_token_that_matches():
+    image = v1.Image(bytes.fromhex('0F114128' '0F11810C020000' 'E800000000'))
+    token = v1.instruction_token(image, 0, capture='f')
+    assert token == v1.InstructionToken('<movups xmmword [rcx+disp8(f)], xmm0>', 4)
+    assert v1.instruction_token(image, 4, capture='f').text == '<movups xmmword [rcx+disp32(f)], xmm0>'
+    assert v1.instruction_token(image, 11, capture='t').text == '<call rel(t)>'
+    # The rendered token matches its own instruction and captures the field.
+    assert v1.Pattern(token.text).match_at(image, 0).captures['f'].value == 0x28
+    general = v1.instruction_token(image, 0, generalize_registers=True, any_displacement=True)
+    assert general.text == '<movups xmmword [nonstack+disp8], vec>'
+
+
+def test_instruction_token_errors():
+    image = v1.Image(bytes.fromhex('90'))
+    with pytest.raises(v1.CompileError) as nothing:
+        v1.instruction_token(image, 0, capture='f')
+    assert nothing.value.code == 'InvalidArgument'
+    with pytest.raises(v1.ExecutionError) as outside:
+        v1.instruction_token(image, 1)
+    assert outside.value.code == 'InvalidAddress'
+
+
+def test_v1_token_cli(tmp_path, capsys):
+    from maml import v1_token
+    flat = tmp_path / 'flat.bin'
+    flat.write_bytes(bytes.fromhex('CC' '8B4110' 'C3'))
+    assert v1_token.main([str(flat), '0x1', '--flat', '--count', '2', '--capture', 'field']) == 0
+    assert capsys.readouterr().out.strip() == '<mov eax, dword [rcx+disp8(field)]> <ret>'
+    assert v1_token.main([str(flat), '0x0', '--flat', '--capture', 'field']) == 1
+    assert 'InvalidArgument' in capsys.readouterr().err

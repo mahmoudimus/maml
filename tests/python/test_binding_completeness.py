@@ -42,6 +42,7 @@ HEADERS = {
     "pipeline": ROOT / "include" / "maml" / "v1_pipeline.hpp",
     "generate": ROOT / "include" / "maml" / "generate.hpp",
     "mamlscan": ROOT / "include" / "maml" / "mamlscan.hpp",
+    "token": ROOT / "include" / "maml" / "v1_token.hpp",
 }
 
 # C++ field name -> Python field name, for the renames the binding is FORCED
@@ -87,6 +88,7 @@ def py_fields(cls):
 BOUND = [
     ("pipeline", "Trace", v1.StageResult),
     ("pipeline", "PipelineResult", v1.PipelineResult),
+    ("token", "Token", v1.InstructionToken),
     ("generate", "Candidate", _core.Candidate),
     ("generate", "Resolution", _core.Resolution),
     ("generate", "Options", _core.Options),
@@ -322,3 +324,9 @@ def test_they_are_still_dataclasses_and_still_frozen():
     assert r == v1.StageResult("bytes", 1, 2, None)
     with pytest.raises(AttributeError):
         r.into = 9
+
+
+def test_every_instruction_token_field_is_populated():
+    token = v1.instruction_token(v1.Image(bytes.fromhex("8B4110")), 0, capture="f")
+    assert token.text == "<mov eax, dword [rcx+disp8(f)]>"
+    assert token.length == 3
