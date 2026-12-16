@@ -1,13 +1,22 @@
 # MAML
 
-MAML stands for **Mahmoud’s Address Matching Language**, a byte-oriented binary
-matching language.
-Patterns describe bytes, gaps, captures, and references. Pipelines transform
-matches and address sets. Cursor-machine mechanics stay below compilation.
+**Mahmoud’s Address Matching Language** (MAML) is a language for authoring,
+generating, and verifying binary locators. A pattern describes the bytes and
+references to match. A pipeline specifies which address or value to return.
 
-**Status:** v1 is the language. Patterns, pipelines, generation, and the CLIs
-use `maml::v1` / `maml.Pattern` / `maml.Pipeline`. There is no unversioned
-dialect and no `--dialect` switch.
+| Workflow | How you build a locator |
+| --- | --- |
+| Manual | Write a pattern or compose a pipeline in text, C++, or Python. |
+| Automatic | [Generate candidates](#semantic-generation-and-nibble-masks) for a known target, generalize changing bytes, and verify the result across builds. |
+| Interactive (proposed) | In [IDA SigMaker](docs/plans/2026-12-16-sigmaker-maml-export.spec.md), select an anchor, edit operand masks, and check the resolved target before copying the locator. |
+
+The design goal is to **generate a locator, edit it by hand, and run it again**
+through the same public v1 compiler. Today the generator emits editable patterns
+with separate target-selection metadata. The [round-trip invariant](docs/plans/2026-12-16-sigmaker-maml-export.spec.md#round-trip-invariant)
+requires exported locators to express that selection in MAML source.
+
+Patterns, pipelines, generation, and the CLIs use v1 (`maml::v1` in C++,
+`maml.Pattern` and `maml.Pipeline` in Python). There is no `--dialect` switch.
 
 ```text
 E8 rel32(callee) [3..5] 4C 8B D0 48 85 C0 74 ??
