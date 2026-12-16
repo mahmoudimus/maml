@@ -115,6 +115,50 @@ TEST_CASE("v1 seeded execution agrees with exhaustive search", "[v1]") {
     }
 }
 
+TEST_CASE("v1 masked searches agree with exhaustive starts across lanes, tails and limits", "[v1][masked]") {
+    using namespace maml::v1;
+    std::mt19937 rng(413);
+    std::vector<uint8_t> bytes(168, 0xAB);
+    for (const auto text : { "AB AB", "?? A? ?? ?B ??", "?B AB A?", "?? ??", "?? A? ??", "AB", "?? 0? AB ?C ??" }) {
+        const Pattern pattern(text);
+        for (size_t n = 0; n < bytes.size(); ++n) {
+            // Dense, overlapping hits, including the last legal start. Then
+            // change interior bytes so anchor hits also include false positives.
+            std::fill(bytes.begin(), bytes.end(), 0xAB);
+            for (int trial = 0; trial < 2; ++trial) {
+                if (trial)
+                    for (auto& b : bytes)
+                        b = std::array<uint8_t, 4>{ 0xAB, 0x0B, 0xAC, 0xAB }[rng() % 4];
+                const Image image{ std::span<const uint8_t>(bytes).subspan(1, n), 0x140000000 };
+                auto expected = pattern.find_all(image, 0, true);
+                REQUIRE(pattern.find_all(image) == expected);
+                const size_t limit = 1 + n % 70;
+                if (expected.size() > limit)
+                    expected.resize(limit);
+                REQUIRE(pattern.find_all(image, limit) == expected);
+            }
+        }
+    }
+}
+
+TEST_CASE("v1 masked scans retain checked end addresses and skip unconstrained edges", "[v1][masked]") {
+    using namespace maml::v1;
+    std::vector<uint8_t> bytes(260, 0);
+    const Pattern pattern("?? A? FF ?B ??");
+    for (size_t offset : { 15, 32, 63, 80, 127, 255 }) {
+        bytes[offset + 1] = 0xAF;
+        bytes[offset + 2] = 0xFF;
+        bytes[offset + 3] = 0x1B;
+    }
+    const Image image{ bytes, UINT64_MAX - 132 };
+    const auto hits = pattern.find_all(image);
+    REQUIRE(hits == pattern.find_all(image, 0, true));
+    REQUIRE(hits.size() == 5);
+    REQUIRE(hits.back().offset == 127);
+    REQUIRE(pattern.find_all(Image{ bytes }).back().offset == 255);
+    REQUIRE(pattern.find_all(Image{ bytes, UINT64_MAX }).empty());
+}
+
 TEST_CASE("v1 generator emits and verifies nibble masks", "[v1][generate]") {
     using namespace maml::v1;
     std::array<uint8_t, 128> a, b;

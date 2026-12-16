@@ -75,8 +75,9 @@ assert result.ok and result.values[0].value == 6
 
 `Pattern.schema` is the union of declared names. `match_at(image, offset)` tests
 exactly that buffer offset; `find(image)` returns the first match;
-`find_all(image, limit=0)` returns all matches. `exhaustive=True` disables seed
-selection for differential checks. A match contains its buffer offset and an
+`find_all(image, limit=0)` returns all matches. `exhaustive=True` bypasses
+masked scanning and seed selection for differential checks.
+A match contains its buffer offset and an
 immutable dictionary of present captures. `capture(name)` returns a
 `CaptureValue(value, kind, space, site)` (`site` is `None` except for a
 instruction token's `disp(name)`) or `None` for a declared absent capture;
@@ -666,9 +667,10 @@ Search visits start offsets in ascending order, including the end offset for
 zero-width patterns. Each start yields its first successful path, trying
 alternatives left to right and gaps shortest first. Match records are distinct
 by start offset within a scan; address/value stages sort and deduplicate typed
-values. Seed selection is conservative: it derives fixed literal runs from the
-compiled instructions up to uncertain control flow and uses the existing SIMD
-scanner. Patterns without a usable seed fall back to exhaustive starts.
+values. A flat sequence of byte instructions uses masked scanning, including
+patterns made entirely of nibble masks or wildcards. Other programs use fixed
+literal runs from the compiled instructions up to uncertain control flow as
+seeds. Without a usable seed, the general matcher tries every start.
 
 Patterns and pipelines are limited to 65,536 UTF-8 source bytes; patterns allow
 64 nested groups and 256 declared captures (counted after quantifier
@@ -950,9 +952,12 @@ keeps its buffer alive; callers must also keep mutable buffer contents stable
 while other threads scan them. GIL release permits concurrent execution but
 is not, by itself, a measured scaling claim.
 
-The scanner chooses among provably fixed literal runs using occurrence counts,
-then uses fixed-byte filtering before full matching. NEON or SSE2 accelerate
-literal scanning when available; a scalar fallback remains functional. Inspect
+For byte-only patterns, the scanner compares the first and last constrained
+bytes across four 16-byte vectors at a time on NEON and SSE2. A separate
+verifier checks the remaining masks in offset order. Leading and trailing
+wildcards count toward the pattern length. Short tails and platforms without
+SIMD use scalar comparisons. For more complex patterns the scanner ranks
+literal runs by occurrence count before full matching. Inspect
 `maml.simd_backend()` (`neon`, `sse2`, or `scalar`) and use `mamlbench` to measure
 the build on the actual host rather than carrying over timing figures.
 

@@ -159,6 +159,143 @@ namespace maml::v1 {
             Continuation continuation = Continuation::Sequential;
         };
 
+        // A flat sequence of byte instructions can be checked without entering
+        // the VM. Keep original positions so wildcard edges still consume bytes.
+        class MaskedScan {
+            struct Byte {
+                uint8_t mask, value;
+                bool matches(uint8_t input) const {
+                    return (input & mask) == value;
+                }
+            };
+            std::vector<Byte> bytes;
+            size_t first = 0, last = 0;
+
+            bool verify(const uint8_t* data, size_t start, std::vector<Match>& out, size_t limit) const {
+                for (size_t j = first + 1; j < last; ++j)
+                    if (!bytes[j].matches(data[start + j]))
+                        return false;
+                out.push_back({ start, {}, {} });
+                return limit && out.size() == limit;
+            }
+
+#if defined(MAML_SIMD_NEON) || defined(MAML_SIMD_SSE2)
+#if defined(MAML_SIMD_NEON)
+            using Vector = uint8x16_t;
+            struct Anchor {
+                Vector mask, value;
+                explicit Anchor(Byte b) : mask(vdupq_n_u8(b.mask)), value(vdupq_n_u8(b.value)) {}
+                Vector compare(const uint8_t* p) const {
+                    return vceqq_u8(vandq_u8(vld1q_u8(p), mask), value);
+                }
+            };
+            static Vector both(Vector a, Vector b) { return vandq_u8(a, b); }
+            static Vector either(Vector a, Vector b) { return vorrq_u8(a, b); }
+            // Compress each matching byte into four adjacent set bits.
+            static uint64_t lanes(Vector v) {
+                return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(v), 4)), 0);
+            }
+            static constexpr unsigned lane_bits = 4;
+#else
+            using Vector = __m128i;
+            struct Anchor {
+                Vector mask, value;
+                explicit Anchor(Byte b) : mask(_mm_set1_epi8(static_cast<char>(b.mask))),
+                                          value(_mm_set1_epi8(static_cast<char>(b.value))) {}
+                Vector compare(const uint8_t* p) const {
+                    return _mm_cmpeq_epi8(_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const Vector*>(p)), mask), value);
+                }
+            };
+            static Vector both(Vector a, Vector b) { return _mm_and_si128(a, b); }
+            static Vector either(Vector a, Vector b) { return _mm_or_si128(a, b); }
+            static unsigned lanes(Vector v) { return static_cast<unsigned>(_mm_movemask_epi8(v)); }
+            static constexpr unsigned lane_bits = 1;
+#endif
+            // Leave lane enumeration, verification and Match allocation off
+            // the common path. Visit groups and lanes in increasing order.
+            template <typename... Groups>
+#if defined(__GNUC__) || defined(__clang__)
+            [[gnu::cold, gnu::noinline]]
+#elif defined(_MSC_VER)
+            __declspec(noinline)
+#endif
+            bool verify_groups(const uint8_t* data, size_t start, std::vector<Match>& out, size_t limit, Groups... groups) const {
+                auto visit = [&](Vector group) {
+                    auto bits = lanes(group);
+                    while (bits) {
+                        const unsigned lane = std::countr_zero(bits) / lane_bits;
+                        if (verify(data, start + lane, out, limit))
+                            return true;
+                        constexpr auto mask = (decltype(bits){ 1 } << lane_bits) - 1;
+                        bits &= ~(mask << (lane_bits * lane));
+                    }
+                    start += 16;
+                    return false;
+                };
+                return (visit(groups) || ...);
+            }
+#endif
+
+        public:
+            void compile(std::span<const Instruction> code) {
+                if (code.empty() || !std::all_of(code.begin(), code.end(), [](const auto& i) { return i.op == Op::Byte; }))
+                    return;
+                bytes.reserve(code.size());
+                for (const auto& i : code)
+                    bytes.push_back({ i.mask, i.value });
+                while (first < bytes.size() && !bytes[first].mask)
+                    ++first;
+                last = bytes.size() - 1;
+                while (last > first && !bytes[last].mask)
+                    --last;
+            }
+
+            bool available() const { return !bytes.empty(); }
+
+            std::vector<Match> scan(const Image& image, size_t limit) const {
+                std::vector<Match> out;
+                // Accept checks the cursor *after* the last byte as well.
+                const size_t size = static_cast<size_t>(std::min<uint64_t>(image.bytes.size(), UINT64_MAX - image.base));
+                if (size < bytes.size())
+                    return out;
+                const size_t starts = size - bytes.size() + 1;
+                if (first == bytes.size()) {
+                    const auto count = limit ? std::min(starts, limit) : starts;
+                    out.reserve(count);
+                    for (size_t pos = 0; pos < count; ++pos)
+                        out.push_back({ pos, {}, {} });
+                    return out;
+                }
+                auto data = image.bytes.data();
+                size_t pos = 0;
+#if defined(MAML_SIMD_NEON) || defined(MAML_SIMD_SSE2)
+                const Anchor a(bytes[first]), b(bytes[last]);
+                auto compare = [&](size_t i) {
+                    return both(a.compare(data + i + first), b.compare(data + i + last));
+                };
+                // Count legal starts, not remaining bytes. Even the last
+                // anchor of the fourth load is then inside the image.
+                for (; starts - pos >= 64; pos += 64) {
+                    const auto g0 = compare(pos), g1 = compare(pos + 16);
+                    const auto g2 = compare(pos + 32), g3 = compare(pos + 48);
+                    if (lanes(either(either(g0, g1), either(g2, g3))) &&
+                        verify_groups(data, pos, out, limit, g0, g1, g2, g3))
+                        return out;
+                }
+                for (; starts - pos >= 16; pos += 16) {
+                    const auto group = compare(pos);
+                    if (lanes(group) && verify_groups(data, pos, out, limit, group))
+                        return out;
+                }
+#endif
+                for (; pos < starts; ++pos)
+                    if (bytes[first].matches(data[pos + first]) && bytes[last].matches(data[pos + last]) &&
+                        verify(data, pos, out, limit))
+                        break;
+                return out;
+            }
+        };
+
         // ---- instruction tokens: <mnemonic operand, ...> ----
         // A token decodes one instruction at the cursor. Without an operand
         // list it matches any operands; with one, it matches every operand
@@ -1011,6 +1148,7 @@ namespace maml::v1 {
         std::vector<detail::Instruction> code_;
         std::vector<detail::InsnToken> tokens_;
         std::vector<std::string> vars_;
+        detail::MaskedScan masked_;
         // An exact run that starts `lo..hi` bytes after the match start. A
         // window comes from instruction tokens (1..15) and bounded gaps.
         struct Seed {
@@ -1065,6 +1203,7 @@ namespace maml::v1 {
             detail::Parser parser(source, schema_, tokens_, vars_);
             auto ast = parser.parse();
             detail::lower(ast, code_);
+            masked_.compile(code_);
             code_.push_back({});
         }
         const std::vector<std::string>& schema() const {
@@ -1309,6 +1448,8 @@ namespace maml::v1 {
         }
         std::vector<Match> find_all(const Image& image, size_t limit = 0, bool exhaustive = false,
             const std::map<uint64_t, uint64_t>* boundaries = nullptr) const {
+            if (!exhaustive && masked_.available())
+                return masked_.scan(image, limit);
             std::vector<Match> matches;
             auto accept = [&](uint64_t offset) {
                 if (auto m = match_at(image, offset, 1000000, 0, UINT64_MAX, boundaries))
