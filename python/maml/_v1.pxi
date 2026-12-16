@@ -1,5 +1,6 @@
 # cython: language_level=3
 """Native execution bridge for the explicit MAML v1 dialect."""
+from cpython cimport array as carray
 from libc.stdint cimport uint8_t, uint64_t, int64_t
 from libcpp cimport bool as cbool
 from libcpp.string cimport string
@@ -64,6 +65,9 @@ cdef extern from "maml/v1_pipeline.hpp" namespace "maml::v1" nogil:
         CPattern(const string&) except +maml_v1_error
         const vector[string]& schema()
         vector[CMatch] find_all(const CImage&, size_t, cbool) except +maml_v1_error
+        vector[uint64_t] find_offsets(const CImage&, size_t, cbool) except +maml_v1_error
+        size_t count(const CImage&, size_t, cbool) except +maml_v1_error
+        cbool contains(const CImage&, cbool) except +maml_v1_error
     cdef cppclass CTrace "maml::v1::Trace":
         string stage
         size_t into
@@ -127,6 +131,21 @@ cdef vector[CRange] ranges(object items):
         out.push_back(r)
     return out
 
+# The caller keeps both the byte buffer and instruction map alive during the scan.
+cdef CImage _pattern_image(bytes data, uint64_t base, mapping, instructions,
+                           map[uint64_t,uint64_t]& bounds) except *:
+    cdef map[uint64_t,uint64_t] mapper=mapping
+    cdef const uint8_t* buf=data
+    if instructions:
+        # The same checks Pipeline.run applies to instruction ranges.
+        for begin,end in instructions:
+            if begin >= end or end > len(data):
+                raise ValueError('InvalidArgument', 'Invalid instruction range', 0)
+            if bounds.count(begin) and bounds[begin] != end:
+                raise ValueError('InvalidArgument', 'Conflicting instruction lengths', 0)
+            bounds[begin]=end
+    return maml_v1_image(buf,len(data),base,mapper,&bounds if instructions else NULL)
+
 cdef class NativePattern:
     cdef CPattern* ptr
     def __cinit__(self, str text):
@@ -137,18 +156,8 @@ cdef class NativePattern:
     def schema(self):
         return tuple(s.decode() for s in self.ptr.schema())
     def scan(self, bytes data, uint64_t base, mapping, start=None, size_t limit=0, cbool exhaustive=False, instructions=None):
-        cdef map[uint64_t,uint64_t] mapper=mapping
         cdef map[uint64_t,uint64_t] bounds
-        cdef const uint8_t* buf=data
-        if instructions:
-            # The same checks Pipeline.run applies to instruction ranges.
-            for begin,end in instructions:
-                if begin >= end or end > len(data):
-                    raise ValueError('InvalidArgument', 'Invalid instruction range', 0)
-                if bounds.count(begin) and bounds[begin] != end:
-                    raise ValueError('InvalidArgument', 'Conflicting instruction lengths', 0)
-                bounds[begin]=end
-        cdef CImage image=maml_v1_image(buf,len(data),base,mapper,&bounds if instructions else NULL)
+        cdef CImage image = _pattern_image(data, base, mapping, instructions, bounds)
         cdef vector[CMatch] result
         cdef uint64_t at=0 if start is None else start
         if start is None:
@@ -158,6 +167,34 @@ cdef class NativePattern:
             with nogil:
                 result=maml_v1_match_at(self.ptr[0],image,at)
         return matches(result)
+
+    def find_offsets(self, bytes data, uint64_t base, mapping, size_t limit=0, cbool exhaustive=False, instructions=None):
+        cdef map[uint64_t,uint64_t] bounds
+        cdef CImage image = _pattern_image(data, base, mapping, instructions, bounds)
+        cdef vector[uint64_t] offsets
+        with nogil:
+            offsets = self.ptr.find_offsets(image, limit, exhaustive)
+        # Copy once into Python-owned storage without boxing each offset.
+        cdef carray.array result = carray.array('Q')
+        if not offsets.empty():
+            carray.extend_buffer(result, <char*>offsets.data(), offsets.size())
+        return result
+
+    def count(self, bytes data, uint64_t base, mapping, size_t limit=0, cbool exhaustive=False, instructions=None):
+        cdef map[uint64_t,uint64_t] bounds
+        cdef CImage image = _pattern_image(data, base, mapping, instructions, bounds)
+        cdef size_t result
+        with nogil:
+            result = self.ptr.count(image, limit, exhaustive)
+        return result
+
+    def contains(self, bytes data, uint64_t base, mapping, cbool exhaustive=False, instructions=None):
+        cdef map[uint64_t,uint64_t] bounds
+        cdef CImage image = _pattern_image(data, base, mapping, instructions, bounds)
+        cdef cbool result
+        with nogil:
+            result = self.ptr.contains(image, exhaustive)
+        return result
 
 cdef class NativePipeline:
     cdef CPipeline* ptr

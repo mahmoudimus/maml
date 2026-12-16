@@ -172,6 +172,10 @@ def test_pattern_scans_honour_image_instruction_boundaries():
     assert [m.offset for m in pattern.find_all(v1.Image(data))] == [1]
     bounded = v1.Image(data, instructions=[(0, 9), (9, 10)])
     assert pattern.find_all(bounded) == []
+    assert not pattern.find_offsets(bounded)
+    assert pattern.count(bounded) == 0
+    assert not pattern.contains(bounded)
+    assert list(pattern.find_offsets(v1.Image(data))) == [1]
     assert pattern.match_at(bounded, 1) is None
     assert v1.Pattern("<mov rax, qword fs:[0x28]>").match_at(bounded, 0).offset == 0
 

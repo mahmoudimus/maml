@@ -187,6 +187,21 @@ class Pattern:
                       limit=limit, exhaustive=exhaustive, instructions=image.instructions)
         return _matches(raw, self.schema)
 
+    def find_offsets(self, image, *, limit=0, exhaustive=False):
+        """Return ascending buffer offsets as an owned array('Q'), including overlaps."""
+        return _native(self._native.find_offsets, image.data, image.base, image.pointer_map,
+                       limit=_u64(limit), exhaustive=exhaustive, instructions=image.instructions)
+
+    def count(self, image, *, limit=0, exhaustive=False):
+        """Count matching starts without storing results. A zero limit means all."""
+        return _native(self._native.count, image.data, image.base, image.pointer_map,
+                       limit=_u64(limit), exhaustive=exhaustive, instructions=image.instructions)
+
+    def contains(self, image, *, exhaustive=False):
+        """Stop at the first successful match and return a bool."""
+        return _native(self._native.contains, image.data, image.base, image.pointer_map,
+                       exhaustive=exhaustive, instructions=image.instructions)
+
     def find(self, image):
         hits = self.find_all(image, limit=1)
         return hits[0] if hits else None

@@ -1,6 +1,7 @@
 from maml import Function
 """Semantic frontend acceptance tests; the JSON fixtures supply independent answers."""
 import importlib
+from array import array
 import json
 from pathlib import Path
 import pytest
@@ -9,6 +10,55 @@ import pytest
 def api():
     assert importlib.util.find_spec('maml.v1') is not None, 'MAML v1 frontend is missing'
     return importlib.import_module('maml.v1')
+
+
+@pytest.mark.parametrize('text,data,expected', [
+    ('A? ?B', 'AB AB AB AB', [0, 1, 2]),
+    ('?? ??', '00 00 00', [0, 1]),
+    ('BB', 'AB AB', []),
+    ('@(here)', '', [0]),
+    ('E8 rel32(callee):follow CC', '90 E8 01 00 00 00 90 CC', [1]),
+    ('(AA | BB) [0..2] @(x) CC', 'AA BB CC', [0, 1]),
+])
+def test_compact_results(text, data, expected):
+    v1 = api()
+    pattern = v1.Pattern(text)
+    image = v1.Image(bytes.fromhex(data), base=0x140000000)
+    for exhaustive in (False, True):
+        assert pattern.contains(image, exhaustive=exhaustive) is bool(expected)
+        for limit in (0, 1, 2, 100):
+            hits = expected[:limit or None]
+            offsets = pattern.find_offsets(image, limit=limit, exhaustive=exhaustive)
+            assert isinstance(offsets, array) and offsets.typecode == 'Q' and offsets.itemsize == 8
+            assert list(offsets) == hits
+            count = pattern.count(image, limit=limit, exhaustive=exhaustive)
+            assert type(count) is int and count == len(hits)
+
+
+def test_compact_results_stop_before_later_execution_error():
+    v1 = api()
+    pattern = v1.Pattern('(AA | BB [0..1025])')
+    image = v1.Image(bytes.fromhex('AA BB') + bytes(1025))
+    assert pattern.contains(image) is True
+    assert pattern.count(image, limit=1) == 1
+    assert list(pattern.find_offsets(image, limit=1)) == [0]
+    for method in (pattern.find_offsets, pattern.count):
+        with pytest.raises(v1.ExecutionError, match='checkpoint'):
+            method(image)
+        for limit in (-1, True, 1 << 64):
+            with pytest.raises(ValueError):
+                method(image, limit=limit)
+
+
+def test_compact_results_respect_pointer_mapping():
+    v1 = api()
+    data = (1 << 42).to_bytes(8, 'little') + b'\xcc'
+    pattern = v1.Pattern('ptr64(p):follow CC')
+    assert not pattern.contains(v1.Image(data))
+    image = v1.Image(data, base=100, pointer_map={1 << 42: 108})
+    assert pattern.contains(image)
+    assert pattern.count(image) == 1
+    assert list(pattern.find_offsets(image)) == [0]
 
 
 def test_relative_capture_and_follow():

@@ -83,6 +83,28 @@ immutable dictionary of present captures. `capture(name)` returns a
 instruction token's `disp(name)`) or `None` for a declared absent capture;
 unknown names raise `SchemaError`.
 
+When you only need match positions, a count, or a yes/no answer, use the
+same compiled `Pattern` in Python or C++. These methods skip construction
+of full `Match` results.
+
+| Method | Python | C++ | Behavior |
+| --- | --- | --- | --- |
+| `find_offsets(image)` | `array('Q')` | `std::vector<uint64_t>` | Ascending buffer offsets, including overlaps |
+| `count(image)` | `int` | `size_t` | Counts matching starts without storing them |
+| `contains(image)` | `bool` | `bool` | Stops at the first match |
+
+`find_offsets` and `count` accept the same `limit` as `find_all`. Zero means
+unlimited. All three support `exhaustive`. Offsets exclude the image base
+even when a pattern captures or follows a reference.
+
+```python
+image = v1.Image(bytes.fromhex("AB AB AB"), base=0x140000000)
+pattern = v1.Pattern("A? ?B")
+assert list(pattern.find_offsets(image)) == [0, 1]
+assert pattern.count(image, limit=1) == 1
+assert pattern.contains(image)
+```
+
 `v1.Image(data, base=0, pointer_map={}, code=(), rodata=(), functions=(), instructions=(), data_ranges=())` takes an
 immutable byte snapshot. Ranges are half-open buffer offsets, supplied as
 `(begin, end)` pairs or `maml.Range` objects. Captured cursor and relative

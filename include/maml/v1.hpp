@@ -159,6 +159,38 @@ namespace maml::v1 {
             Continuation continuation = Continuation::Sequential;
         };
 
+        // Both scanners report starts in order. Only full matches need the
+        // schema and named captures. With no destination we just count hits.
+        struct ScanOutput {
+            size_t limit;
+            std::vector<Match>* matches = nullptr;
+            std::vector<uint64_t>* offsets = nullptr;
+            size_t count = 0;
+
+            bool emit(uint64_t start, Match* full = nullptr) {
+                if (matches)
+                    matches->push_back(full ? std::move(*full) : Match{ start, {}, {} });
+                else if (offsets)
+                    offsets->push_back(start);
+                ++count;
+                return limit && count == limit;
+            }
+
+            void all_starts(size_t starts) {
+                const size_t n = limit ? std::min(starts, limit) : starts;
+                if (matches)
+                    matches->reserve(n);
+                else if (offsets)
+                    offsets->reserve(n);
+                else {
+                    count = n;
+                    return;
+                }
+                for (size_t pos = 0; pos < n; ++pos)
+                    emit(pos);
+            }
+        };
+
         // A flat sequence of byte instructions can be checked without entering
         // the VM. Keep original positions so wildcard edges still consume bytes.
         class MaskedScan {
@@ -171,12 +203,11 @@ namespace maml::v1 {
             std::vector<Byte> bytes;
             size_t first = 0, last = 0;
 
-            bool verify(const uint8_t* data, size_t start, std::vector<Match>& out, size_t limit) const {
+            bool verify(const uint8_t* data, size_t start, ScanOutput& out) const {
                 for (size_t j = first + 1; j < last; ++j)
                     if (!bytes[j].matches(data[start + j]))
                         return false;
-                out.push_back({ start, {}, {} });
-                return limit && out.size() == limit;
+                return out.emit(start);
             }
 
 #if defined(MAML_SIMD_NEON) || defined(MAML_SIMD_SSE2)
@@ -219,12 +250,12 @@ namespace maml::v1 {
 #elif defined(_MSC_VER)
             __declspec(noinline)
 #endif
-            bool verify_groups(const uint8_t* data, size_t start, std::vector<Match>& out, size_t limit, Groups... groups) const {
+            bool verify_groups(const uint8_t* data, size_t start, ScanOutput& out, Groups... groups) const {
                 auto visit = [&](Vector group) {
                     auto bits = lanes(group);
                     while (bits) {
                         const unsigned lane = std::countr_zero(bits) / lane_bits;
-                        if (verify(data, start + lane, out, limit))
+                        if (verify(data, start + lane, out))
                             return true;
                         constexpr auto mask = (decltype(bits){ 1 } << lane_bits) - 1;
                         bits &= ~(mask << (lane_bits * lane));
@@ -252,19 +283,15 @@ namespace maml::v1 {
 
             bool available() const { return !bytes.empty(); }
 
-            std::vector<Match> scan(const Image& image, size_t limit) const {
-                std::vector<Match> out;
+            void scan(const Image& image, ScanOutput& out) const {
                 // Accept checks the cursor *after* the last byte as well.
                 const size_t size = static_cast<size_t>(std::min<uint64_t>(image.bytes.size(), UINT64_MAX - image.base));
                 if (size < bytes.size())
-                    return out;
+                    return;
                 const size_t starts = size - bytes.size() + 1;
                 if (first == bytes.size()) {
-                    const auto count = limit ? std::min(starts, limit) : starts;
-                    out.reserve(count);
-                    for (size_t pos = 0; pos < count; ++pos)
-                        out.push_back({ pos, {}, {} });
-                    return out;
+                    out.all_starts(starts);
+                    return;
                 }
                 auto data = image.bytes.data();
                 size_t pos = 0;
@@ -279,20 +306,19 @@ namespace maml::v1 {
                     const auto g0 = compare(pos), g1 = compare(pos + 16);
                     const auto g2 = compare(pos + 32), g3 = compare(pos + 48);
                     if (lanes(either(either(g0, g1), either(g2, g3))) &&
-                        verify_groups(data, pos, out, limit, g0, g1, g2, g3))
-                        return out;
+                        verify_groups(data, pos, out, g0, g1, g2, g3))
+                        return;
                 }
                 for (; starts - pos >= 16; pos += 16) {
                     const auto group = compare(pos);
-                    if (lanes(group) && verify_groups(data, pos, out, limit, group))
-                        return out;
+                    if (lanes(group) && verify_groups(data, pos, out, group))
+                        return;
                 }
 #endif
                 for (; pos < starts; ++pos)
                     if (bytes[first].matches(data[pos + first]) && bytes[last].matches(data[pos + last]) &&
-                        verify(data, pos, out, limit))
+                        verify(data, pos, out))
                         break;
-                return out;
             }
         };
 
@@ -1315,11 +1341,19 @@ namespace maml::v1 {
         }
         std::optional<Match> match_at(const Image& image, uint64_t start, size_t work_limit = 1000000, uint64_t end_min = 0, uint64_t end_max = UINT64_MAX,
             const std::map<uint64_t, uint64_t>* boundaries = nullptr) const {
+            std::optional<Match> result;
+            execute(image, start, work_limit, end_min, end_max, boundaries, &result);
+            return result;
+        }
+
+    private:
+        bool execute(const Image& image, uint64_t start, size_t work_limit, uint64_t end_min, uint64_t end_max,
+            const std::map<uint64_t, uint64_t>* boundaries, std::optional<Match>* result) const {
             if (!boundaries)
                 boundaries = image.instructions;
             using detail::Op;
             if (start > image.bytes.size())
-                return std::nullopt;
+                return false;
             struct State {
                 size_t pc;
                 uint64_t cursor;
@@ -1355,11 +1389,15 @@ namespace maml::v1 {
                     if (i.op == Op::Accept) {
                         if (s.cursor < end_min || s.cursor > end_max)
                             break;
-                        Match m{ start, schema_, {} };
-                        for (size_t k = 0; k < schema_.size(); ++k)
-                            if (s.captures[k])
-                                m.captures.push_back({ schema_[k], *s.captures[k] });
-                        return m;
+                        if (result) {
+                            auto& m = result->emplace();
+                            m.offset = start;
+                            m.schema = schema_;
+                            for (size_t k = 0; k < schema_.size(); ++k)
+                                if (s.captures[k])
+                                    m.captures.push_back({ schema_[k], *s.captures[k] });
+                        }
+                        return true;
                     }
                     if (i.op == Op::Jump) {
                         s.pc = i.target;
@@ -1444,32 +1482,38 @@ namespace maml::v1 {
                     s.cursor = destination - image.base;
                 }
             }
-            return std::nullopt;
+            return false;
         }
-        std::vector<Match> find_all(const Image& image, size_t limit = 0, bool exhaustive = false,
-            const std::map<uint64_t, uint64_t>* boundaries = nullptr) const {
+        void scan(const Image& image, detail::ScanOutput& out, bool exhaustive,
+            const std::map<uint64_t, uint64_t>* boundaries) const {
             if (!exhaustive && masked_.available())
-                return masked_.scan(image, limit);
-            std::vector<Match> matches;
+                return masked_.scan(image, out);
             auto accept = [&](uint64_t offset) {
-                if (auto m = match_at(image, offset, 1000000, 0, UINT64_MAX, boundaries))
-                    matches.push_back(std::move(*m));
-                return limit && matches.size() >= limit;
+                std::optional<Match> hit;
+                if (!execute(image, offset, 1000000, 0, UINT64_MAX, boundaries, out.matches ? &hit : nullptr))
+                    return false;
+                return out.emit(offset, hit ? &*hit : nullptr);
             };
             const auto choices = seeds();
             if (!exhaustive && !choices.empty()) {
                 if (image.bytes.empty())
-                    return matches;
+                    return;
                 // Cost of a seed: its hits times the starts each hit implies.
                 const Seed* best = nullptr;
                 size_t cost = SIZE_MAX;
                 for (const auto& s : choices) {
                     if (s.bytes.size() > image.bytes.size())
-                        return matches;
+                        return;
+                    // A single seed needs no frequency pass. This also lets
+                    // first-hit searches stop without scanning the rest.
+                    if (choices.size() == 1) {
+                        best = &s;
+                        break;
+                    }
                     const size_t width = s.hi - s.lo + 1;
                     const size_t c = locate::count_up_to(image.bytes, s.bytes, cost / width + 1);
                     if (!c)
-                        return matches;
+                        return;
                     if (c <= SIZE_MAX / width && c * width < cost) {
                         best = &s;
                         cost = c * width;
@@ -1489,14 +1533,39 @@ namespace maml::v1 {
                             next = std::max<uint64_t>(next, pos - best->lo + 1);
                             return false;
                         });
-                    return matches;
+                    return;
                 }
             }
             for (size_t pos = 0;; ++pos) {
                 if (accept(pos) || pos == image.bytes.size())
                     break;
             }
+        }
+
+    public:
+        std::vector<Match> find_all(const Image& image, size_t limit = 0, bool exhaustive = false,
+            const std::map<uint64_t, uint64_t>* boundaries = nullptr) const {
+            std::vector<Match> matches;
+            detail::ScanOutput out{ limit, &matches };
+            scan(image, out, exhaustive, boundaries);
             return matches;
+        }
+        std::vector<uint64_t> find_offsets(const Image& image, size_t limit = 0, bool exhaustive = false,
+            const std::map<uint64_t, uint64_t>* boundaries = nullptr) const {
+            std::vector<uint64_t> offsets;
+            detail::ScanOutput out{ limit, nullptr, &offsets };
+            scan(image, out, exhaustive, boundaries);
+            return offsets;
+        }
+        size_t count(const Image& image, size_t limit = 0, bool exhaustive = false,
+            const std::map<uint64_t, uint64_t>* boundaries = nullptr) const {
+            detail::ScanOutput out{ limit };
+            scan(image, out, exhaustive, boundaries);
+            return out.count;
+        }
+        bool contains(const Image& image, bool exhaustive = false,
+            const std::map<uint64_t, uint64_t>* boundaries = nullptr) const {
+            return count(image, 1, exhaustive, boundaries) != 0;
         }
         std::optional<Match> find(const Image& image) const {
             auto matches = find_all(image, 1);

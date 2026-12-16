@@ -45,6 +45,12 @@ TEST_CASE("v1 preserves reference values and continuation", "[v1]") {
     REQUIRE(a->capture("x")->value == 6);
     REQUIRE(a->capture("x")->kind == "ResolvedRelativeTarget");
     REQUIRE(maml::v1::Pattern("E8 rel32(x):follow CC").match_at(image, 0));
+    const maml::v1::Pattern follow("E8 rel32(x):follow CC");
+    for (bool exhaustive : { false, true }) {
+        REQUIRE(follow.find_offsets(image, 0, exhaustive) == std::vector<uint64_t>{ 0 });
+        REQUIRE(follow.count(image, 0, exhaustive) == 1);
+        REQUIRE(follow.contains(image, exhaustive));
+    }
     REQUIRE_THROWS_AS(a->capture("typo"), maml::v1::Error);
 }
 
@@ -132,10 +138,17 @@ TEST_CASE("v1 masked searches agree with exhaustive starts across lanes, tails a
                 const Image image{ std::span<const uint8_t>(bytes).subspan(1, n), 0x140000000 };
                 auto expected = pattern.find_all(image, 0, true);
                 REQUIRE(pattern.find_all(image) == expected);
+                REQUIRE(pattern.contains(image) == !expected.empty());
+                REQUIRE(pattern.count(image) == expected.size());
                 const size_t limit = 1 + n % 70;
                 if (expected.size() > limit)
                     expected.resize(limit);
                 REQUIRE(pattern.find_all(image, limit) == expected);
+                std::vector<uint64_t> offsets;
+                for (const auto& hit : expected)
+                    offsets.push_back(hit.offset);
+                REQUIRE(pattern.find_offsets(image, limit) == offsets);
+                REQUIRE(pattern.count(image, limit) == offsets.size());
             }
         }
     }
