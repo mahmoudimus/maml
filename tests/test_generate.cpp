@@ -2347,6 +2347,62 @@ TEST_CASE("dedup keys on the resolving triple, not on the pattern text alone",
     REQUIRE(sa[1]->anchor_delta == 0x40);
 }
 
+TEST_CASE("tail selection probes each length at most once and stops at the floor",
+          "[generate][prefer_short]") {
+    for (const size_t full : { 2, 4, 5, 64 }) {
+        for (size_t need = 1; need <= full + 1; ++need) {
+            std::set<size_t> probes;
+            const auto floor = std::min(full, generate::detail::kMinLiteralRun);
+            const auto keep = generate::detail::shortest_unique_length(full, [&](size_t length) {
+                REQUIRE(length >= floor);
+                REQUIRE(length <= full);
+                REQUIRE(probes.insert(length).second);
+                return length >= need;
+            });
+            if (need > full) {
+                REQUIRE_FALSE(keep);
+            } else {
+                REQUIRE(keep == std::max(floor, need));
+                if (need <= floor)
+                    REQUIRE(probes.size() == 1);
+            }
+        }
+    }
+}
+
+TEST_CASE("two matching starts are ambiguous even when they capture the same target",
+          "[generate][prefer_short][consensus]") {
+    auto bytes = make_xref_image_varied(0x100,
+        { { 0x200, { 0xAA, 0xBB, 0x11, 0x22, 0x33 } },
+          { 0x300, { 0xAA, 0xBB, 0x11, 0x22, 0x33 } } });
+    std::vector<generate::Range> code{ { 0, bytes.size() } };
+    generate::Options options;
+    options.max_len = 5;
+    auto cs = generate::candidates({ bytes, code, {}, {} }, 0x100, options);
+    const auto* ref = first_of(cs, generate::Strategy::Xref);
+    REQUIRE(ref != nullptr);
+    REQUIRE(ref->pattern == "E8 rel32(target) AA BB 11 22 33");
+    REQUIRE(generate::resolve_consensus(bytes, { *ref }).empty());
+}
+
+TEST_CASE("a failed checked displacement cannot make a shorter competing RIP tail unique",
+          "[generate][prefer_short][ripref]") {
+    // At target zero, operand_end + displacement underflows before target_add=4.
+    // Only the other instruction matches the short prefix. Its fifth byte differs.
+    std::vector<uint8_t> bytes(512, 0xCC);
+    put_rip_insn(bytes, 32, { 0x48, 0xC7 }, 0x05, 0, { 1, 0, 0, 0 });
+    put_rip_insn(bytes, 96, { 0x48, 0xC7 }, 0x05, 256, { 1, 0, 0, 0 });
+    bytes[96 + 11] = 0x90;
+    std::vector<generate::Range> code{ { 16, bytes.size() } };
+    generate::Options options;
+    options.max_len = 8;
+    auto cs = generate::candidates({ bytes, code, {}, {} }, 0, options);
+    const auto* ref = first_rr(cs);
+    REQUIRE(ref != nullptr);
+    REQUIRE(ref->literals == 8);
+    REQUIRE(generate::resolve_consensus(bytes, { *ref }).empty());
+}
+
 TEST_CASE("prefer_short emits the SHORTEST unique run, not the longest",
           "[generate][integration][prefer_short]") {
     // The distinctive run appears TWICE, differing only from its fifth byte
@@ -2930,6 +2986,7 @@ TEST_CASE("rip_lea_index agrees with rip_refs_to, target for target",
     for (uint64_t t : targets)
         wanted.insert(t);
     const auto index = generate::rip_lea_index(img, wanted);
+    REQUIRE(generate::rip_lea_index(img, {}).empty());
 
     for (uint64_t t : targets) {
         const std::vector<uint64_t> scanned = generate::rip_refs_to(img, t);

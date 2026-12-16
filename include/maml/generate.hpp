@@ -88,7 +88,7 @@ namespace maml {
             // the deeper anchor is the only reason a Body candidate ever
             // survives verification for such a function.
             //
-            // The cost is one full-image scan per offset tried, so a caller
+            // Each offset tried can require a full-image scan, so a caller
             // generating for thousands of targets against a 137MB image may
             // want it off; the anchors it then gets are worse, not wrong.
             bool deep_anchor = true;
@@ -365,6 +365,8 @@ namespace maml {
         inline std::unordered_map<uint64_t, std::vector<uint64_t>>
         rip_lea_index(const Image& img, const std::unordered_set<uint64_t>& wanted) {
             std::unordered_map<uint64_t, std::vector<uint64_t>> out;
+            if (wanted.empty())
+                return out;
             const uint8_t* base = img.bytes.data();
             const size_t n = img.bytes.size();
             for (const Range& r : img.code) {
@@ -672,7 +674,7 @@ namespace maml {
 
             // THE FLOOR ON A TRAILING LITERAL RUN. Uniqueness alone will
             // happily stop at ONE byte: on a fixture whose filler is 0xCC, a
-            // single 0x4C is already unique, and the bisection below has no
+            // single 0x4C is already unique, and the search below has no
             // reason of its own to keep looking.
             //
             // A one- or two-byte run is the worst case twice over.
@@ -697,48 +699,18 @@ namespace maml {
             // window cannot be padded into a four-byte one).
             inline constexpr size_t kMinLiteralRun = 4;
 
-            // The shortest trailing literal run, in bytes, for which
-            // `head` + that run still matches exactly once in `img` --
-            // or `full` when even the full run does not, since then no
-            // shorter one can either. `head` carries its own trailing
-            // separator (or is empty); the run's bytes start at `tail`.
-            //
-            // BISECTION IS VALID BECAUSE UNIQUENESS IS MONOTONE IN THE RUN'S
-            // LENGTH, and that is a precondition, not an optimisation.
-            // Extending a trailing literal run only ADDS constraints, so it
-            // can only remove matches, never add one; and the site the bytes
-            // were copied from always matches, so the count never reaches
-            // zero. The hit count is therefore non-increasing in L and never
-            // below 1: unique at length L implies unique at every length
-            // greater than L. Without that, a binary search would be a guess
-            // -- it never examines most of the lengths it skips.
-            //
-            // A 64-byte run costs ~7 full-image scans rather than 64. Seven
-            // scans of a 137MB image is still not free; that cost is what
-            // `prefer_short` buys, which is why it is an option rather than
-            // the only behaviour.
-            //
-            // Never returns 0, and never less than kMinLiteralRun unless
-            // `full` is itself below it. An empty run would leave Body with
-            // no pattern at all, and one floor across every strategy is
-            // easier to reason about than one per shape.
-            inline size_t shortest_unique_tail(std::span<const uint8_t> img,
-                const std::string& head, const uint8_t* tail, size_t full,
-                size_t save_index) {
-                auto unique_at = [&](size_t len) {
-                    try {
-                        return v1::Pattern(head + hex_bytes(tail, len)).find_all(v1::Image{ img }, 2).size() == 1;
-                    } catch (...) {
-                        return false;
-                    }
-                };
-                if (full <= kMinLiteralRun || !unique_at(full))
-                    return full;
-                // hi is known unique; lo is the floor, and the floor is
-                // kMinLiteralRun rather than 1 -- see the note on it. The
-                // bisection therefore never examines a length below the
-                // floor, so it also never pays for one.
-                size_t lo = kMinLiteralRun, hi = full;
+            // Given a matching source site, extending its literal tail can
+            // only remove other starts, so uniqueness is monotone. Try the
+            // minimum first and bisect only if it still has competitors.
+            // A miss at full length tells Body to try the next anchor.
+            template <typename UniqueAt>
+            inline std::optional<size_t> shortest_unique_length(size_t full, UniqueAt unique_at) {
+                const size_t floor = std::min(full, kMinLiteralRun);
+                if (unique_at(floor))
+                    return floor;
+                if (floor == full || !unique_at(full))
+                    return std::nullopt;
+                size_t lo = floor + 1, hi = full;
                 while (lo < hi) {
                     const size_t mid = lo + (hi - lo) / 2;
                     if (unique_at(mid))
@@ -747,6 +719,37 @@ namespace maml {
                         lo = mid + 1;
                 }
                 return hi;
+            }
+
+            // Compile the full window first so even an early success at the
+            // floor respects the pattern size limit. Count distinct starts,
+            // including two references that resolve to the same target.
+            inline std::optional<size_t> unique_tail(std::span<const uint8_t> img,
+                const std::string& head, const uint8_t* tail, size_t full, bool shorten, uint64_t site) {
+                const v1::Image image{ img };
+                const v1::Pattern window(head + hex_bytes(tail, full));
+                // A reference can fail checked arithmetic at its source even
+                // when its bytes agree. A unique prefix elsewhere would then
+                // be misleading. Literal-only windows match by construction.
+                if (!head.empty() && !window.match_at(image, site))
+                    return std::nullopt;
+                auto unique_at = [&](size_t len) {
+                    if (len == full)
+                        return window.count(image, 2) == 1;
+                    return v1::Pattern(head + hex_bytes(tail, len)).count(image, 2) == 1;
+                };
+                if (!shorten)
+                    return unique_at(full) ? std::optional<size_t>(full) : std::nullopt;
+                return shortest_unique_length(full, unique_at);
+            }
+
+            // Reference and string anchors keep their full tail when it
+            // cannot be shortened. Verification decides whether to keep them.
+            inline size_t shortest_unique_tail(std::span<const uint8_t> img,
+                const std::string& head, const uint8_t* tail, size_t full, uint64_t site) {
+                if (full <= kMinLiteralRun)
+                    return full;
+                return unique_tail(img, head, tail, full, true, site).value_or(full);
             }
 
         } // namespace detail
@@ -877,10 +880,11 @@ namespace maml {
                 bucket[b].push_back(std::move(c));
             };
 
-            for (uint64_t site : callers_of(img, target)) {
-                // The PER-STRATEGY cap, which is also what bounds the work:
-                // shortening a tail costs ~7 full-image scans, so this loop
-                // must not run once per caller on a target with 768 of them.
+            // Xref and depth-one string anchors use the same caller list.
+            const auto to_target = callers_of(img, target);
+            for (uint64_t site : to_target) {
+                // Stop when this strategy fills its budget. A shared tail
+                // can require several scans to find its shortest unique prefix.
                 if (bucket[kXref].size() >= cap)
                     break;
                 const uint64_t after = site + 5;           // past the E8 rel32
@@ -897,7 +901,7 @@ namespace maml {
                 const std::string kXrefHead = "E8 rel32(target) ";
                 if (opt.prefer_short)
                     take = detail::shortest_unique_tail(img.bytes, kXrefHead,
-                        img.bytes.data() + after, take, 1);
+                        img.bytes.data() + after, take, site);
 
                 Candidate c;
                 c.strategy = Strategy::Xref;
@@ -1002,37 +1006,20 @@ namespace maml {
                         c.anchor_site = anchor;       // target + delta, where the run starts
                         c.save_index = 0;             // no capture -- the match itself
                         c.anchor_delta = (int64_t)delta;
-                        c.literals = take;
-                        c.pattern = hex_bytes(img.bytes.data() + anchor, take);
-
-                        bool distinctive = false;
-                        try {
-                            distinctive = v1::Pattern(c.pattern).find_all(v1::Image{ img.bytes }, 2).size() == 1;
-                        } catch (...) {
-                            distinctive = false;
-                        }
-
-                        if (distinctive) {
-                            // Body's whole pattern IS the trailing literal
-                            // run, and nothing follows it, so prefer_short
-                            // shortens it to the least that stays unique.
-                            // Only reachable when the full window is already
-                            // unique, which is the bisection's precondition.
-                            if (opt.prefer_short) {
-                                const size_t keep = detail::shortest_unique_tail(
-                                    img.bytes, "", img.bytes.data() + anchor, take, 0);
-                                c.literals = keep;
-                                c.pattern = hex_bytes(img.bytes.data() + anchor, keep);
+                        const auto* tail = img.bytes.data() + anchor;
+                        const auto keep = detail::unique_tail(img.bytes, "", tail, take, opt.prefer_short, anchor);
+                        if (keep || !fallback) {
+                            c.literals = keep.value_or(take);
+                            c.pattern = hex_bytes(tail, c.literals);
+                            // Body consists of one literal run, so there is
+                            // no second seed to compare for rarity.
+                            c.seed.bytes.assign(tail, tail + c.literals);
+                            if (keep) {
+                                emit(kBody, std::move(c));
+                                fallback.reset();
+                                break;
                             }
-                            c.seed = seed_for(c.pattern);
-                            emit(kBody, std::move(c));
-                            fallback.reset();
-                            break;      // found a distinctive anchor -- stop here
-                        }
-
-                        if (!fallback) {
-                            c.seed = seed_for(c.pattern);
-                            fallback = std::move(c); // remember delta 0's candidate
+                            fallback = std::move(c);
                         }
                         if (!opt.deep_anchor)
                             break;      // not willing to search further for one
@@ -1114,7 +1101,6 @@ namespace maml {
                         wanted.insert(s.rva);
                 const auto lea_index = rip_lea_index(img, wanted);
 
-                const std::vector<uint64_t> to_target = callers_of(img, target);
                 const auto target_fn = enclosing_function(img, target);
 
                 // Ascending RVA, because strings() guarantees that order and a
@@ -1177,7 +1163,7 @@ namespace maml {
                         // may shorten it.
                         if (opt.prefer_short)
                             take = detail::shortest_unique_tail(img.bytes, lea + " ",
-                                base + after, take, 0);
+                                base + after, take, site);
 
                         Candidate c;
                         c.strategy = Strategy::StringAnchor;
@@ -1325,7 +1311,7 @@ namespace maml {
                         take = clamp_reference_tail(img, ref.site, after, take);
                         if (take && opt.prefer_short)
                             take = detail::shortest_unique_tail(img.bytes, head + " ",
-                                base + after, take, 1);
+                                base + after, take, ref.site);
                     }
 
                     // No room for context leaves the bare `48 8B 0D $ { ' }`
@@ -1375,10 +1361,8 @@ namespace maml {
         // breaking change for callers of this header.
         namespace detail {
 
-            // True when `c.pattern` matches exactly once in `img` and that
-            // match resolves to `want`. Uniqueness uses find_all with limit
-            // 2: it stops at the second hit rather than enumerating every
-            // match in a 137MB image.
+            // Stop at the second matching start. Only a named target needs
+            // a full match, and neither path needs a second scan.
             inline std::optional<uint64_t> resolve_semantic(std::span<const uint8_t> image, const Candidate& c) {
                 if (c.dialect != "maml-v1" || c.save_index != 0)
                     throw v1::Error("InvalidArgument", "Invalid semantic candidate metadata");
@@ -1387,24 +1371,25 @@ namespace maml {
                     if (c.anchor_delta)
                         throw v1::Error("InvalidArgument", "A captured target cannot also use anchor_delta");
                     (void)v1::Match{ 0, pattern.schema(), {} }.capture(c.target_capture);
-                }
-                const auto hits = pattern.find_all(v1::Image{ image }, 2);
-                if (hits.size() != 1)
-                    return std::nullopt;
-                if (!c.target_capture.empty()) {
+                    const auto hits = pattern.find_all(v1::Image{ image }, 2);
+                    if (hits.size() != 1)
+                        return std::nullopt;
                     auto value = hits[0].capture(c.target_capture);
                     if (!value || value->space != "image")
                         return std::nullopt;
                     return value->value;
                 }
+                const auto offsets = pattern.find_offsets(v1::Image{ image }, 2);
+                if (offsets.size() != 1)
+                    return std::nullopt;
                 uint64_t target;
                 if (c.anchor_delta >= 0) {
-                    if (hits[0].offset < uint64_t(c.anchor_delta))
+                    if (offsets[0] < uint64_t(c.anchor_delta))
                         return std::nullopt;
-                    return hits[0].offset - uint64_t(c.anchor_delta);
+                    return offsets[0] - uint64_t(c.anchor_delta);
                 }
                 const uint64_t magnitude = uint64_t(-(c.anchor_delta + 1)) + 1;
-                if (!v1::add(hits[0].offset, magnitude, target))
+                if (!v1::add(offsets[0], magnitude, target))
                     return std::nullopt;
                 return target;
             }
@@ -1569,8 +1554,10 @@ namespace maml {
             if (opt.nibble_wildcards && (int)out.size() < opt.want) {
                 // Pair linear programs only. Full tails align by structure,
                 // not by guessed instruction boundaries or string edits.
-                wide.prefer_short = false;
-                source = candidates(a, target_a, wide);
+                if (wide.prefer_short) {
+                    wide.prefer_short = false;
+                    source = candidates(a, target_a, wide);
+                }
                 const auto peers = candidates(b, target_b, wide);
                 for (const auto& ca : source) {
                     if ((int)out.size() >= opt.want)
