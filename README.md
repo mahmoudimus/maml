@@ -369,6 +369,43 @@ image = v1.Image.from_pe(path)  # maps stored VAs to logical addresses, base=0
 result = query.run(image)
 ```
 
+### Sharing one loaded image between processes
+
+`Image.from_pe` flattens and indexes the whole binary, which costs seconds and
+a private copy of the bytes in every process. `save_flat` writes the result
+once; every process then maps it read-only:
+
+```python
+image = v1.Image.from_pe(path)
+image.save_flat("wow.flat")            # atomic: temp file + os.replace
+
+with v1.Image.open_flat("wow.flat") as image:   # mmap ACCESS_READ, zero-copy
+    result = query.run(image)
+```
+
+`image.data` is a read-only `memoryview` of the mapping, so processes that open
+the same file share its pages. The native entry points accept any C-contiguous
+buffer, so `bytes`, a read-only `memoryview` and an `mmap` view all work
+without a copy. `Image(...)` keeps `bytes` and read-only buffers as they are
+and copies a writable buffer (`bytearray`, writable `memoryview`, or a
+read-only view of a `bytearray`), so a caller cannot change a live image.
+
+The file is a 64-byte header (magic `MAMLFLAT`, format version, checksums),
+little-endian 64-bit metadata blocks, and the image bytes at a 4096-byte
+aligned offset. `open_flat` raises `ValueError` for a bad magic, an unknown
+version, a truncated or oversized file, or damaged header or metadata. Only the
+header and metadata are checksummed; the data section is not read at open time,
+so damage inside it is not detected.
+
+On Windows a mapped file cannot be replaced or deleted. `save_flat` must target
+a path that no process has mapped (`os.replace` raises `PermissionError`
+otherwise); write a new file name and switch readers over, or `close()` every
+reader first. `Image.close()` (or leaving the `with` block) releases the
+mapping; it raises `BufferError`, after making the image unusable, if the
+caller still holds a view of `image.data`. On an in-memory image `close()` does
+nothing. Code that never calls it is unaffected: the mapping is released when
+the image is garbage collected.
+
 ```cpp
 auto query = maml::v1::PipelineBuilder().str("PitchUpStart").ptrrefs()
     .offset(8).read_ptr().func(maml::v1::FunctionMode::Strict).build();

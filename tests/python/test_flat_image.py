@@ -1,6 +1,7 @@
 """Flat image files: save_flat/open_flat, buffer-protocol entry points, Image immutability."""
 import mmap
 import os
+import re
 import struct
 import zlib
 
@@ -14,18 +15,19 @@ QUERIES = [
     'str("PitchUpStart") -> ptrrefs',
 ]
 PATTERNS = ['48 8B ?? 20', '48 89 5C 24 ?? 57', 'E8 rel32(callee):follow CC', 'C3']
+SRC = 0x7FF600000000   # the address the file was linked at; pointers in the data hold these
 CODE = bytes.fromhex('48 8B 41 20 C3 CC 48 89 5C 24 08 57 E8 01 00 00 00 CC C3 CC')
 
 
 def make_image(base=0x140000000):
     raw = bytearray(0x400)
     raw[0x100:0x10d] = b'PitchUpStart\0'
-    struct.pack_into('<QQ', raw, 0x200, 0x140000100, 0x140000300)
+    struct.pack_into('<QQ', raw, 0x200, SRC + 0x100, SRC + 0x300)
     raw[0x300:0x300 + len(CODE)] = CODE
     # Second function is made of two disjoint spans.
     return v1.Image(
         raw, base=base,
-        pointer_map={0x140000100: base + 0x100, 0x140000300: base + 0x300, 0x1400003f0: base + 0x3f0},
+        pointer_map={SRC + 0x100: base + 0x100, SRC + 0x300: base + 0x300, SRC + 0x3f0: base + 0x3f0},
         rodata=[(0x100, 0x120)], data_ranges=[(0x200, 0x230)], code=[(0x300, 0x320), (0x330, 0x340)],
         instructions=[(0x300, 0x304), (0x304, 0x305)],
         functions=[Function(0x300, [(0x300, 0x306)]), Function(0x306, [(0x306, 0x312), (0x330, 0x338)])])
@@ -44,6 +46,15 @@ def flat(tmp_path):
     return path
 
 
+def rejected(path, pattern, what):
+    try:
+        v1.Image.open_flat(path)
+    except ValueError as exc:
+        assert re.search(pattern, str(exc)), f'{what}: rejected with the wrong error: {exc}'
+        return
+    pytest.fail(f'{what}: open_flat accepted the file')
+
+
 def buffers(raw):
     yield 'bytes', raw
     yield 'bytearray', bytearray(raw)
@@ -57,14 +68,16 @@ def test_native_entry_points_take_any_buffer(tmp_path):
     pattern, pipeline = v1.Pattern('48 8B ?? 20')._native, v1.Pipeline(QUERIES[0])._native
     path = tmp_path / 'raw.bin'
     path.write_bytes(raw)
-    with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
-        sources = list(buffers(raw)) + [('mmap view', memoryview(mapping))]
+    with open(path, 'rb') as f:
+        mapping = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    mapped = memoryview(mapping)
+    try:
         want_scan = pattern.scan(raw, image.base, image.pointer_map)
         want_run = pipeline.run(raw, image.base, image.pointer_map, image.code, image.rodata,
                                 image.functions, image.instructions, image.data_ranges)
         want_token = _core.native_instruction_token(raw, 0, 0x300, '', False, False, False)
-        assert want_scan, 'fixture should match so the comparison is not vacuous'
-        for name, buf in sources:
+        assert want_scan and want_run[3], 'fixture should match so the comparison is not vacuous'
+        for name, buf in list(buffers(raw)) + [('mmap view', mapped)]:
             assert pattern.scan(buf, image.base, image.pointer_map) == want_scan, f'scan over {name}'
             assert list(pattern.find_offsets(buf, image.base, image.pointer_map)) == [0x300], f'find_offsets over {name}'
             assert pattern.count(buf, image.base, image.pointer_map) == 1, f'count over {name}'
@@ -72,20 +85,17 @@ def test_native_entry_points_take_any_buffer(tmp_path):
             assert pipeline.run(buf, image.base, image.pointer_map, image.code, image.rodata,
                                 image.functions, image.instructions, image.data_ranges) == want_run, f'run over {name}'
             assert _core.native_instruction_token(buf, 0, 0x300, '', False, False, False) == want_token, f'token over {name}'
-        del sources, buf
-
-
-def test_native_entry_points_take_an_empty_buffer():
-    assert v1.Pattern('90').count(v1.Image(b'')) == 0
-    assert v1.Pattern('90').count(v1.Image(memoryview(b''))) == 0
+    finally:
+        buf = None
+        mapped.release()
+        mapping.close()
 
 
 def test_read_only_buffers_are_kept_without_copying():
     raw = bytes(range(256))
     assert v1.Image(raw).data is raw, 'bytes must be kept, not copied'
-    view = memoryview(raw)
-    image = v1.Image(view)
-    assert image.data.obj is raw, 'a read-only memoryview must share its exporter'
+    image = v1.Image(memoryview(raw))
+    assert isinstance(image.data, memoryview) and image.data.obj is raw, 'a read-only memoryview must share its exporter'
     assert image.data.readonly
 
 
@@ -101,9 +111,12 @@ def test_writable_buffers_are_copied():
 
 
 def test_non_contiguous_and_non_byte_buffers_still_work():
-    assert bytes(v1.Image(memoryview(b'abcdef')[::2]).data) == b'ace', 'strided views are copied'
-    wide = memoryview(bytes(range(8))).cast('H')
-    assert bytes(v1.Image(wide).data) == bytes(range(8))
+    strided = v1.Image(memoryview(b'abcdef')[::2])
+    assert bytes(strided.data) == b'ace', 'strided views are copied'
+    assert v1.Pattern('63').count(strided) == 1, 'a strided view must be made contiguous before it reaches native code'
+    wide = v1.Image(memoryview(bytes(range(8))).cast('H'))
+    assert bytes(wide.data) == bytes(range(8))
+    assert v1.Pattern('05 06').count(wide) == 1, 'a 16-bit view must be scanned as bytes'
 
 
 def test_flat_round_trip_preserves_every_field(flat):
@@ -154,6 +167,7 @@ def test_empty_image_round_trips(tmp_path):
     v1.Image(b'', base=7).save_flat(path)
     with v1.Image.open_flat(path) as opened:
         assert opened.base == 7 and len(opened.data) == 0, 'empty image did not round trip'
+        assert v1.Pattern('90').count(opened) == 0 and v1.Pattern('90').count(v1.Image(b'')) == 0
 
 
 def test_every_truncation_is_rejected(flat):
@@ -161,8 +175,7 @@ def test_every_truncation_is_rejected(flat):
     for cut in (0, 1, 8, 63, 64, 100, 4095, 4096, len(raw) - 1):
         bad = flat.with_name(f'cut{cut}')
         bad.write_bytes(raw[:cut])
-        with pytest.raises(ValueError, match='not a valid MAML flat image'):
-            v1.Image.open_flat(bad)
+        rejected(bad, 'not a valid MAML flat image', f'file cut to {cut} of {len(raw)} bytes')
 
 
 def test_bad_magic_version_and_damage_are_rejected(flat):
@@ -175,44 +188,37 @@ def test_bad_magic_version_and_damage_are_rejected(flat):
 
     bad = bytearray(raw)
     bad[0:8] = b'NOTMAML!'
-    with pytest.raises(ValueError, match='bad magic'):
-        v1.Image.open_flat(write(bad, 'magic'))
+    rejected(write(bad, 'magic'), 'bad magic', 'wrong magic')
 
     bad = bytearray(raw)
     struct.pack_into('<I', bad, 8, 99)
     struct.pack_into('<I', bad, 60, zlib.crc32(bytes(bad[:60])))
-    with pytest.raises(ValueError, match='unsupported format version 99'):
-        v1.Image.open_flat(write(bad, 'version'))
+    rejected(write(bad, 'version'), 'unsupported format version 99', 'unknown version')
 
     bad = bytearray(raw)
     bad[20] ^= 0xFF      # inside the header, checksum left stale
-    with pytest.raises(ValueError, match='header checksum'):
-        v1.Image.open_flat(write(bad, 'header'))
+    rejected(write(bad, 'header'), 'header checksum', 'damaged header')
 
     bad = bytearray(raw)
     bad[64 + 8 * 7] ^= 0xFF  # first metadata block
-    with pytest.raises(ValueError, match='metadata checksum'):
-        v1.Image.open_flat(write(bad, 'meta'))
+    rejected(write(bad, 'meta'), 'metadata checksum', 'damaged metadata')
 
-    with pytest.raises(ValueError, match='inconsistent layout'):
-        v1.Image.open_flat(write(raw + b'\0', 'trailing'))
+    rejected(write(raw + b'\0', 'trailing'), 'inconsistent layout', 'trailing byte')
 
 
 def test_open_flat_rejects_metadata_that_points_outside_the_image(tmp_path):
-    # A well-formed file whose checksums are right but whose function span
-    # leaves the image must not reach native code.
+    # Checksums are right but a function span leaves the image: it must not reach native code.
     path = tmp_path / 'ok.flat'
     make_image().save_flat(path)
     raw = bytearray(path.read_bytes())
     meta_size = struct.unpack_from('<Q', raw, 32)[0]
-    words = len(raw[64:64 + meta_size]) // 8
+    words = meta_size // 8
     struct.pack_into('<Q', raw, 64 + (words - 1) * 8, 0x10000)   # last span end
     struct.pack_into('<I', raw, 56, zlib.crc32(bytes(raw[64:64 + meta_size])))
     struct.pack_into('<I', raw, 60, zlib.crc32(bytes(raw[:60])))
     bad = tmp_path / 'bad.flat'
     bad.write_bytes(bytes(raw))
-    with pytest.raises(ValueError, match='function spans'):
-        v1.Image.open_flat(bad)
+    rejected(bad, 'function spans', 'a function span past the end of the image')
 
 
 def test_failed_open_releases_its_mapping(flat, monkeypatch):
@@ -240,7 +246,7 @@ def test_save_flat_is_atomic(tmp_path, monkeypatch):
     monkeypatch.setattr(os, 'replace', fail)
     with pytest.raises(OSError, match='simulated'):
         v1.Image(b'\x90' * 64).save_flat(path)
-    assert path.read_bytes() == before, 'the existing file was modified by a failed save'
+    assert path.exists() and path.read_bytes() == before, 'the existing file was lost or modified by a failed save'
     assert sorted(p.name for p in tmp_path.iterdir()) == ['image.flat'], 'a temporary file was left behind'
 
 
