@@ -410,7 +410,9 @@ a path that no process has mapped (`os.replace` raises `PermissionError`
 otherwise); write a new file name and switch readers over, or `close()` every
 reader first. `Image.close()` (or leaving the `with` block) releases the
 mapping and makes the image unusable. If any caller still holds an export of
-`image.data` (a slice, `memoryview(image.data)`, or an iterator over it),
+`image.data` (a slice, `memoryview(image.data)`, or a consumer that holds the
+buffer such as `re.finditer(pattern, image.data)`; plain `iter(image.data)` does
+not),
 `close()` raises `BufferError`, and the mapping and, on Windows, the file stay
 locked until those views are released. The same
 applies when the image is only garbage collected while such a view is alive.
