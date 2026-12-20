@@ -384,11 +384,19 @@ with v1.Image.open_flat("wow.flat") as image:   # mmap ACCESS_READ, zero-copy
 ```
 
 `image.data` is a read-only `memoryview` of the mapping, so processes that open
-the same file share its pages. The native entry points accept any C-contiguous
-buffer, so `bytes`, a read-only `memoryview` and an `mmap` view all work
-without a copy. `Image(...)` keeps `bytes` and read-only buffers as they are
-and copies a writable buffer (`bytearray`, writable `memoryview`, or a
-read-only view of a `bytearray`), so a caller cannot change a live image.
+the same file share its pages. Called directly, the native entry points
+(`NativePattern.*`, `NativePipeline.run`, `native_instruction_token`) take any
+one-dimensional, C-contiguous unsigned-byte buffer: `bytes`, `bytearray`, a
+`memoryview` or an `mmap` view. A 16-bit or two-dimensional view is rejected
+there; `Image(...)` first converts it to a flat byte view (or copies it when it
+is strided).
+
+`Image(...)` keeps `bytes` and read-only buffers as they are and copies a
+writable buffer (`bytearray`, writable `memoryview`, or a read-only view of a
+`bytearray`), so a caller cannot change a live image through the buffer it
+passed. A read-only view does not stop the exporter writing: if the exporter is
+some other mutable object (for example `array('B')`) and you need a snapshot,
+pass `bytes(view)`.
 
 The file is a 64-byte header (magic `MAMLFLAT`, format version, checksums),
 little-endian 64-bit metadata blocks, and the image bytes at a 4096-byte
@@ -401,10 +409,14 @@ On Windows a mapped file cannot be replaced or deleted. `save_flat` must target
 a path that no process has mapped (`os.replace` raises `PermissionError`
 otherwise); write a new file name and switch readers over, or `close()` every
 reader first. `Image.close()` (or leaving the `with` block) releases the
-mapping; it raises `BufferError`, after making the image unusable, if the
-caller still holds a view of `image.data`. On an in-memory image `close()` does
-nothing. Code that never calls it is unaffected: the mapping is released when
-the image is garbage collected.
+mapping and makes the image unusable. It also invalidates any name bound
+directly to `image.data`, but a view derived from it (`image.data[:]`, a slice,
+a `memoryview(image.data)`) keeps the mapping open: `close()` then raises
+`BufferError`, and the file stays locked on Windows until those views are
+released. The same applies when the image is only garbage collected while such
+a view is alive. On an in-memory image `close()` does nothing, and code that
+never calls it is unaffected: the mapping is released when the image and every
+view of it are gone.
 
 ```cpp
 auto query = maml::v1::PipelineBuilder().str("PitchUpStart").ptrrefs()
