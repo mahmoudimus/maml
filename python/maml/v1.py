@@ -3,6 +3,13 @@
 Importing this module selects the ``maml-v1`` dialect. No syntax guessing occurs.
 All pattern/pipeline parsing and binary execution run in the C++ frontend.
 """
+import mmap
+import os
+import secrets
+import struct
+import sys
+import zlib
+from array import array
 from ._containers import Function, validate_functions
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -132,10 +139,70 @@ def _matches(raw, schema):
             for offset,captures in raw]
 
 
+def _snapshot(data):
+    """Return a buffer nobody can mutate, copying only when that takes a copy.
+
+    ``bytes`` and any read-only buffer (for example a memoryview over an
+    ``ACCESS_READ`` mmap) are kept as they are. A writable buffer, or a
+    read-only view whose exporter is a ``bytearray`` (``toreadonly()`` does not
+    stop the owner writing), is copied. Anything that is not a C-contiguous
+    buffer falls back to ``bytes(data)``, as it always did.
+    """
+    if isinstance(data, bytes):
+        return data
+    try:
+        view = memoryview(data)
+    except TypeError:
+        return bytes(data)
+    root = view
+    while isinstance(root, memoryview):
+        root = root.obj
+    if view.readonly and not isinstance(root, bytearray) and view.c_contiguous:
+        return view if view.format == 'B' and view.ndim == 1 else view.cast('B')
+    return bytes(view)
+
+
+_FLAT_MAGIC = b'MAMLFLAT'
+_FLAT_VERSION = 1
+_FLAT_HEADER = struct.Struct('<8sIIQQQQQII')   # 64 bytes; the last field covers the first 60
+_FLAT_ALIGN = 4096
+_FLAT_RANGE_FIELDS = ('code', 'rodata', 'data_ranges', 'instructions')
+
+
+def _le_bytes(values):
+    arr = values if isinstance(values, array) else array('Q', values)
+    if sys.byteorder == 'big':
+        arr = array('Q', arr)
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def _le_array(buffer):
+    arr = array('Q')
+    arr.frombytes(buffer)
+    if sys.byteorder == 'big':
+        arr.byteswap()
+    return arr
+
+
+def _flat_error(path, message):
+    return ValueError(f'{path}: not a valid MAML flat image: {message}')
+
+
 class Image:
-    """Immutable byte snapshot with logical base, explicit pointer map, and RVA ranges."""
+    """Immutable byte snapshot with logical base, explicit pointer map, and RVA ranges.
+
+    ``data`` may be ``bytes`` or any read-only C-contiguous buffer, kept without
+    copying. A writable buffer is copied so a caller cannot change a live image.
+    ``Image.open_flat`` returns an image whose ``data`` is a view of a read-only
+    file mapping; ``close()`` (or ``with``) releases that mapping.
+    """
+    _mapping = None
+    _mapped_view = None
+    _closed = False
+
     def __init__(self, data, *, base=0, pointer_map=None, code=(), rodata=(), functions=(), instructions=(), data_ranges=()):
-        self.data = bytes(data)
+        self._data = _snapshot(data)
         self.base = _u64(base)
         self.pointer_map = {_u64(k):_u64(v) for k,v in (pointer_map or {}).items()}
         def ranges(items):
@@ -143,14 +210,20 @@ class Image:
             for item in items:
                 begin,end = (item.begin,item.end) if hasattr(item,'begin') else item
                 _u64(begin); _u64(end)
-                if not begin <= end <= len(self.data):
+                if not begin <= end <= len(self._data):
                     raise ValueError('Ranges must be half-open offsets within the image')
                 result.append((begin,end))
             return tuple(result)
         self.code, self.rodata = ranges(code), ranges(rodata)
         self.data_ranges = ranges(data_ranges)
         self.instructions = ranges(instructions)
-        self.functions = validate_functions(functions, len(self.data))
+        self.functions = validate_functions(functions, len(self._data))
+
+    @property
+    def data(self):
+        if self._closed:
+            raise ValueError('Image is closed')
+        return self._data
 
     @classmethod
     def from_file(cls, path, **kwargs):
@@ -164,6 +237,171 @@ class Image:
         return cls(loaded.data, base=loaded.base, pointer_map=loaded.pointer_map,
                    code=loaded.code, rodata=loaded.rodata, functions=loaded.functions,
                    data_ranges=loaded.data_ranges, **kwargs)
+
+    def save_flat(self, path):
+        """Write this image as one versioned flat file that ``open_flat`` can map.
+
+        The file is written next to ``path`` and moved into place with
+        ``os.replace``, so a reader never sees a partial file. On Windows a
+        mapped file cannot be replaced: ``path`` must not be mapped by any
+        process (including this one) or ``os.replace`` raises ``PermissionError``.
+        """
+        path = os.fspath(path)
+        data = self.data
+        keys, values = array('Q'), array('Q')
+        for k, v in self.pointer_map.items():
+            keys.append(k)
+            values.append(v)
+        range_lists = [array('Q', [x for pair in getattr(self, name) for x in pair])
+                       for name in _FLAT_RANGE_FIELDS]
+        entries, span_counts, spans = array('Q'), array('Q'), array('Q')
+        for f in self.functions:
+            entries.append(f.entry)
+            span_counts.append(len(f.spans))
+            for lo, hi in f.spans:
+                spans.append(lo)
+                spans.append(hi)
+        counts = [len(keys)] + [len(r) // 2 for r in range_lists] + [len(entries), len(spans) // 2]
+        meta = b''.join(_le_bytes(block) for block in
+                        (counts, keys, values, *range_lists, entries, span_counts, spans))
+        meta_offset = _FLAT_HEADER.size
+        data_offset = -(-(meta_offset + len(meta)) // _FLAT_ALIGN) * _FLAT_ALIGN
+        head = _FLAT_HEADER.pack(_FLAT_MAGIC, _FLAT_VERSION, 0, self.base, meta_offset, len(meta),
+                                 data_offset, len(data), zlib.crc32(meta), 0)
+        head = head[:-4] + struct.pack('<I', zlib.crc32(head[:-4]))
+        tmp = f'{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp'
+        try:
+            with open(tmp, 'xb') as f:
+                f.write(head)
+                f.write(meta)
+                f.write(bytes(data_offset - meta_offset - len(meta)))
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    @classmethod
+    def open_flat(cls, path):
+        """Map a file written by ``save_flat`` read-only and return an Image over it.
+
+        ``data`` is a zero-copy view of the mapping, so processes opening the
+        same file share its pages. Raises ValueError for a bad magic, an
+        unsupported version, a truncated or oversized file, or damaged
+        metadata. Only the header and metadata are checksummed: the data
+        section is not read at open time, so damage inside it is not detected.
+        """
+        path = os.fspath(path)
+        with open(path, 'rb') as f:
+            size = os.fstat(f.fileno()).st_size
+            if size < _FLAT_HEADER.size:
+                raise _flat_error(path, f'truncated ({size} bytes, header needs {_FLAT_HEADER.size})')
+            mapping = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        view = memoryview(mapping)
+        try:
+            return cls._from_flat(path, mapping, view)
+        except BaseException:
+            view.release()
+            mapping.close()
+            raise
+
+    @classmethod
+    def _from_flat(cls, path, mapping, view):
+        size = len(view)
+        (magic, version, _flags, base, meta_offset, meta_size,
+         data_offset, data_size, meta_crc, head_crc) = _FLAT_HEADER.unpack_from(view, 0)
+        if magic != _FLAT_MAGIC:
+            raise _flat_error(path, f'bad magic {magic!r}')
+        if version != _FLAT_VERSION:
+            raise _flat_error(path, f'unsupported format version {version} (this build reads {_FLAT_VERSION})')
+        if zlib.crc32(view[:_FLAT_HEADER.size - 4]) != head_crc:
+            raise _flat_error(path, 'header checksum mismatch')
+        if (meta_offset != _FLAT_HEADER.size or meta_offset + meta_size > data_offset
+                or data_offset % _FLAT_ALIGN or data_offset + data_size != size):
+            raise _flat_error(path, f'truncated or inconsistent layout (file is {size} bytes, '
+                                    f'header describes {data_offset + data_size})')
+        meta = view[meta_offset:meta_offset + meta_size]
+        try:
+            if zlib.crc32(meta) != meta_crc:
+                raise _flat_error(path, 'metadata checksum mismatch')
+            if meta_size % 8 or meta_size < 8 * 7:
+                raise _flat_error(path, 'metadata size is not a whole number of 64-bit words')
+            words = _le_array(meta)
+        finally:
+            meta.release()
+        n_ptr, n_code, n_rodata, n_data, n_ins, n_func, n_spans = words[:7]
+        expected = 7 + 2 * n_ptr + 2 * (n_code + n_rodata + n_data + n_ins) + 2 * n_func + 2 * n_spans
+        if expected != len(words):
+            raise _flat_error(path, f'metadata counts describe {expected} words, found {len(words)}')
+        at = 7
+        def take(n):
+            nonlocal at
+            block = words[at:at + n]
+            at += n
+            return block
+        keys, values = take(n_ptr), take(n_ptr)
+        def pairs(n):
+            flat = take(2 * n)
+            result = tuple(zip(flat[0::2], flat[1::2]))
+            if any(not b <= e <= data_size for b, e in result):
+                raise _flat_error(path, 'a range lies outside the image')
+            return result
+        ranges = [pairs(n) for n in (n_code, n_rodata, n_data, n_ins)]
+        entries, span_counts = take(n_func), take(n_func)
+        flat_spans = take(2 * n_spans)
+        spans = list(zip(flat_spans[0::2], flat_spans[1::2]))
+        if (sum(span_counts) != n_spans
+                or any(not lo < hi <= data_size for lo, hi in spans)):
+            raise _flat_error(path, 'function spans are inconsistent')
+        functions, i = [], 0
+        new, put = Function.__new__, object.__setattr__
+        for entry, n in zip(entries, span_counts):
+            fn = new(Function)
+            put(fn, 'entry', entry)
+            put(fn, 'spans', tuple(spans[i:i + n]))
+            functions.append(fn)
+            i += n
+        image = cls.__new__(cls)
+        image._mapping, image._mapped_view = mapping, view
+        image._data = view[data_offset:data_offset + data_size]
+        image.base = base
+        image.pointer_map = dict(zip(keys, values))
+        image.code, image.rodata, image.data_ranges, image.instructions = ranges
+        image.functions = tuple(functions)
+        return image
+
+    def close(self):
+        """Release the file mapping of an ``open_flat`` image; a no-op otherwise.
+
+        The image is unusable afterwards (``data`` raises ValueError). If the
+        caller still holds views of ``data`` the mapping stays open until they
+        are dropped and BufferError is raised; on Windows that keeps the file
+        locked.
+        """
+        if self._mapping is None:
+            return
+        mapping, view, data = self._mapping, self._mapped_view, self._data
+        self._closed = True
+        self._mapping = self._mapped_view = None
+        self._data = b''
+        data.release()
+        view.release()
+        mapping.close()
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 class Pattern:

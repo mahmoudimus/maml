@@ -131,20 +131,27 @@ cdef vector[CRange] ranges(object items):
         out.push_back(r)
     return out
 
+# Image bytes arrive as any C-contiguous buffer, read-only or not: bytes, a
+# memoryview over an ACCESS_READ mmap, a bytearray. `const uint8_t[::1]` takes
+# the buffer without copying it. An empty buffer has no element to take the
+# address of, hence the explicit NULL.
+cdef inline const uint8_t* _buffer_ptr(const uint8_t[::1] data) noexcept:
+    return &data[0] if data.shape[0] else NULL
+
 # The caller keeps both the byte buffer and instruction map alive during the scan.
-cdef CImage _pattern_image(bytes data, uint64_t base, mapping, instructions,
+cdef CImage _pattern_image(const uint8_t[::1] data, uint64_t base, mapping, instructions,
                            map[uint64_t,uint64_t]& bounds) except *:
     cdef map[uint64_t,uint64_t] mapper=mapping
-    cdef const uint8_t* buf=data
+    cdef const uint8_t* buf=_buffer_ptr(data)
     if instructions:
         # The same checks Pipeline.run applies to instruction ranges.
         for begin,end in instructions:
-            if begin >= end or end > len(data):
+            if begin >= end or end > data.shape[0]:
                 raise ValueError('InvalidArgument', 'Invalid instruction range', 0)
             if bounds.count(begin) and bounds[begin] != end:
                 raise ValueError('InvalidArgument', 'Conflicting instruction lengths', 0)
             bounds[begin]=end
-    return maml_v1_image(buf,len(data),base,mapper,&bounds if instructions else NULL)
+    return maml_v1_image(buf,data.shape[0],base,mapper,&bounds if instructions else NULL)
 
 cdef class NativePattern:
     cdef CPattern* ptr
@@ -155,7 +162,7 @@ cdef class NativePattern:
     @property
     def schema(self):
         return tuple(s.decode() for s in self.ptr.schema())
-    def scan(self, bytes data, uint64_t base, mapping, start=None, size_t limit=0, cbool exhaustive=False, instructions=None):
+    def scan(self, const uint8_t[::1] data, uint64_t base, mapping, start=None, size_t limit=0, cbool exhaustive=False, instructions=None):
         cdef map[uint64_t,uint64_t] bounds
         cdef CImage image = _pattern_image(data, base, mapping, instructions, bounds)
         cdef vector[CMatch] result
@@ -168,7 +175,7 @@ cdef class NativePattern:
                 result=maml_v1_match_at(self.ptr[0],image,at)
         return matches(result)
 
-    def find_offsets(self, bytes data, uint64_t base, mapping, size_t limit=0, cbool exhaustive=False, instructions=None):
+    def find_offsets(self, const uint8_t[::1] data, uint64_t base, mapping, size_t limit=0, cbool exhaustive=False, instructions=None):
         cdef map[uint64_t,uint64_t] bounds
         cdef CImage image = _pattern_image(data, base, mapping, instructions, bounds)
         cdef vector[uint64_t] offsets
@@ -180,7 +187,7 @@ cdef class NativePattern:
             carray.extend_buffer(result, <char*>offsets.data(), offsets.size())
         return result
 
-    def count(self, bytes data, uint64_t base, mapping, size_t limit=0, cbool exhaustive=False, instructions=None):
+    def count(self, const uint8_t[::1] data, uint64_t base, mapping, size_t limit=0, cbool exhaustive=False, instructions=None):
         cdef map[uint64_t,uint64_t] bounds
         cdef CImage image = _pattern_image(data, base, mapping, instructions, bounds)
         cdef size_t result
@@ -188,7 +195,7 @@ cdef class NativePattern:
             result = self.ptr.count(image, limit, exhaustive)
         return result
 
-    def contains(self, bytes data, uint64_t base, mapping, cbool exhaustive=False, instructions=None):
+    def contains(self, const uint8_t[::1] data, uint64_t base, mapping, cbool exhaustive=False, instructions=None):
         cdef map[uint64_t,uint64_t] bounds
         cdef CImage image = _pattern_image(data, base, mapping, instructions, bounds)
         cdef cbool result
@@ -202,10 +209,10 @@ cdef class NativePipeline:
         self.ptr=new CPipeline(text.encode())
     def __dealloc__(self):
         del self.ptr
-    def run(self, bytes data, uint64_t base, mapping, code, rodata, functions, instructions, data_ranges):
+    def run(self, const uint8_t[::1] data, uint64_t base, mapping, code, rodata, functions, instructions, data_ranges):
         cdef map[uint64_t,uint64_t] mapper=mapping
-        cdef const uint8_t* buf=data
-        cdef CImage image=maml_v1_image(buf,len(data),base,mapper)
+        cdef const uint8_t* buf=_buffer_ptr(data)
+        cdef CImage image=maml_v1_image(buf,data.shape[0],base,mapper)
         cdef vector[CRange] c=ranges(code), r=ranges(rodata), ins=ranges(instructions), d=ranges(data_ranges)
         cdef vector[GenFunction_t] fn = _functions_to_vec(functions)
         cdef CResult result
@@ -219,11 +226,11 @@ cdef class NativePipeline:
                    "invalid": t.invalid, "output": t.out} if t.pointer_stats else None)
                  for t in result.trace])
 
-def native_instruction_token(bytes data, uint64_t base, uint64_t offset, str capture,
+def native_instruction_token(const uint8_t[::1] data, uint64_t base, uint64_t offset, str capture,
                              cbool generalize_registers, cbool any_immediate, cbool any_displacement):
     cdef map[uint64_t,uint64_t] mapper
-    cdef const uint8_t* buf=data
-    cdef CImage image=maml_v1_image(buf,len(data),base,mapper)
+    cdef const uint8_t* buf=_buffer_ptr(data)
+    cdef CImage image=maml_v1_image(buf,data.shape[0],base,mapper)
     cdef CTokenOptions options
     options.capture=capture.encode()
     options.generalize_registers=generalize_registers
