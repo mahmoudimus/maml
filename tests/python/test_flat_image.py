@@ -119,6 +119,13 @@ def test_non_contiguous_and_non_byte_buffers_still_work():
     assert v1.Pattern('05 06').count(wide) == 1, 'a 16-bit view must be scanned as bytes'
 
 
+def test_empty_multidimensional_view_is_accepted():
+    import ctypes
+    view = memoryview((ctypes.c_ubyte * 3 * 0)()).toreadonly()
+    assert view.shape == (0, 3) and view.readonly, 'fixture must be an empty read-only 2-D view'
+    assert len(v1.Image(view).data) == 0, 'an empty multidimensional view must become an empty image'
+
+
 def test_flat_round_trip_preserves_every_field(flat):
     original = make_image()
     with v1.Image.open_flat(flat) as opened:
@@ -279,6 +286,16 @@ def test_close_reports_views_the_caller_still_holds(flat):
         opened.close()
     assert opened.closed, 'the image must be unusable even if the mapping outlives it'
     held.release()
+
+
+def test_close_reports_an_export_held_on_data_itself(flat):
+    opened = v1.Image.open_flat(flat)
+    mapping = opened._mapping
+    iterator = re.finditer(b'x', opened.data)   # holds its own export of the data buffer
+    with pytest.raises(BufferError):
+        opened.close()
+    assert opened.closed and not mapping.closed, 'the mapping cannot be closed while an export is alive'
+    del iterator
 
 
 def test_close_is_a_no_op_for_in_memory_images():

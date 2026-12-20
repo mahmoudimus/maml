@@ -11,7 +11,7 @@ All notable user-visible changes to this project are documented here. The format
   `Image` whose `data` is a zero-copy view, so many processes share one copy and
   skip `from_pe`. `Image.close()` / `with` release the mapping. The native
   pattern, pipeline and instruction-token entry points now accept any
-  one-dimensional C-contiguous byte buffer instead of `bytes`; `Image` keeps
+  one-dimensional C-contiguous unsigned-byte buffer instead of `bytes`; `Image` keeps
   read-only buffers without copying and copies writable ones.
 - **Quantifiers.** `X{n}`, `X{m..n}` (maximum 256) and `(...)?` / `<...>?` repeat
   an operation, group or instruction token. The quantifier attaches with no

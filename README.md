@@ -388,8 +388,8 @@ the same file share its pages. Called directly, the native entry points
 (`NativePattern.*`, `NativePipeline.run`, `native_instruction_token`) take any
 one-dimensional, C-contiguous unsigned-byte buffer: `bytes`, `bytearray`, a
 `memoryview` or an `mmap` view. A 16-bit or two-dimensional view is rejected
-there; `Image(...)` first converts it to a flat byte view (or copies it when it
-is strided).
+there; `Image(...)` first converts a read-only contiguous view to a flat byte
+view, and copies it when it is strided or cannot be cast.
 
 `Image(...)` keeps `bytes` and read-only buffers as they are and copies a
 writable buffer (`bytearray`, writable `memoryview`, or a read-only view of a
@@ -409,12 +409,12 @@ On Windows a mapped file cannot be replaced or deleted. `save_flat` must target
 a path that no process has mapped (`os.replace` raises `PermissionError`
 otherwise); write a new file name and switch readers over, or `close()` every
 reader first. `Image.close()` (or leaving the `with` block) releases the
-mapping and makes the image unusable. It also invalidates any name bound
-directly to `image.data`, but a view derived from it (`image.data[:]`, a slice,
-a `memoryview(image.data)`) keeps the mapping open: `close()` then raises
-`BufferError`, and the file stays locked on Windows until those views are
-released. The same applies when the image is only garbage collected while such
-a view is alive. On an in-memory image `close()` does nothing, and code that
+mapping and makes the image unusable. If any caller still holds an export of
+`image.data` (a slice, `memoryview(image.data)`, or an iterator over it),
+`close()` raises `BufferError`, and the mapping and, on Windows, the file stay
+locked until those views are released. The same
+applies when the image is only garbage collected while such a view is alive.
+On an in-memory image `close()` does nothing, and code that
 never calls it is unaffected: the mapping is released when the image and every
 view of it are gone.
 

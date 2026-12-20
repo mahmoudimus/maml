@@ -158,7 +158,12 @@ def _snapshot(data):
     while isinstance(root, memoryview):
         root = root.obj
     if view.readonly and not isinstance(root, bytearray) and view.c_contiguous:
-        return view if view.format == 'B' and view.ndim == 1 else view.cast('B')
+        if view.format == 'B' and view.ndim == 1:
+            return view
+        try:
+            return view.cast('B')
+        except TypeError:   # for example a multidimensional view with a zero-length axis
+            pass
     return bytes(view)
 
 
